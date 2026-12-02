@@ -159,9 +159,23 @@ describe.skipIf(!connectionString)("profile synchronization against PostgreSQL",
     await db.recommendationEvent.create({
       data: { userId: user.id, requestId: recRequest.id, resultId: recResult.id, type: "view" },
     });
+    await db.recommendationEvent.create({
+      data: {
+        userId: user.id,
+        requestId: recRequest.id,
+        resultId: recResult.id,
+        type: "FEEDBACK",
+        metadata: { value: "DISLIKE" },
+      },
+    });
+    await db.userRecordingFeedback.create({
+      data: { userId: user.id, recordingId: randomUUID(), value: "LIKE" },
+    });
     await db.userFeedback.create({
       data: { userId: user.id, requestId: recRequest.id, resultId: recResult.id, value: "LIKE" },
     });
+
+    expect(await db.userRecordingFeedback.count({ where: { userId: user.id } })).toBe(2);
 
     await syncProfile({
       ...input,
@@ -178,6 +192,7 @@ describe.skipIf(!connectionString)("profile synchronization against PostgreSQL",
     expect(await db.playlist.count({ where: { userId: user.id } })).toBe(0);
     expect(await db.playlistTrack.count({ where: { playlistId: playlist.id } })).toBe(0);
     expect(await db.userFeedback.count({ where: { userId: user.id } })).toBe(0);
+    expect(await db.userRecordingFeedback.count({ where: { userId: user.id } })).toBe(0);
     expect(await db.recommendationEvent.count({ where: { userId: user.id } })).toBe(0);
     expect(await db.recommendationRequest.count({ where: { userId: user.id } })).toBe(0);
     expect(await db.recommendationResult.count({ where: { requestId: recRequest.id } })).toBe(0);

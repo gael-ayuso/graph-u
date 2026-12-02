@@ -26,6 +26,7 @@ model User {
   recommendationRequests RecommendationRequest[]
   recommendationEvents   RecommendationEvent[]
   feedback               UserFeedback[]
+  recordingFeedback      UserRecordingFeedback[]
 
   @@map("users")
   @@schema("app")
@@ -153,28 +154,31 @@ model RecommendationModel {
 enum RecommendationStatus {
   PENDING
   COMPLETED
+  INSUFFICIENT_DATA
   FAILED
 
   @@schema("app")
 }
 
 model RecommendationRequest {
-  id          String                     @id @default(uuid())
-  userId      String
-  modelId     String
-  status      RecommendationStatus       @default(PENDING)
-  parameters  Json                       @default("{}")
-  createdAt   DateTime                   @default(now()) @db.Timestamptz(3)
-  completedAt DateTime?                  @db.Timestamptz(3)
-  user        User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  model       RecommendationModel        @relation(fields: [modelId], references: [id], onDelete: Restrict)
-  seeds       RecommendationSeed[]
-  results     RecommendationResult[]
-  events      RecommendationEvent[]
-  feedback    UserFeedback[]
-  evaluations RecommendationEvaluation[]
+  id             String                     @id @default(uuid())
+  userId         String
+  modelId        String
+  status         RecommendationStatus       @default(PENDING)
+  idempotencyKey String?                    @db.VarChar(128)
+  parameters     Json                       @default("{}")
+  createdAt      DateTime                   @default(now()) @db.Timestamptz(3)
+  completedAt    DateTime?                  @db.Timestamptz(3)
+  user           User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  model          RecommendationModel        @relation(fields: [modelId], references: [id], onDelete: Restrict)
+  seeds          RecommendationSeed[]
+  results        RecommendationResult[]
+  events         RecommendationEvent[]
+  feedback       UserFeedback[]
+  evaluations    RecommendationEvaluation[]
 
   @@unique([id, userId])
+  @@unique([userId, idempotencyKey])
   @@index([userId, createdAt])
   @@index([modelId, createdAt])
   @@map("recommendation_request")
@@ -267,5 +271,17 @@ model RecommendationEvaluation {
 
   @@index([requestId, createdAt])
   @@map("recommendation_evaluation")
+  @@schema("app")
+}
+
+model UserRecordingFeedback {
+  userId      String
+  recordingId String         @db.Uuid
+  value       FeedbackValue?
+  user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, recordingId])
+  @@index([userId, value])
+  @@map("user_recording_feedback")
   @@schema("app")
 }

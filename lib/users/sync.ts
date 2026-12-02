@@ -20,6 +20,7 @@ export type PurgeTx = {
   userFavoriteArtist: { deleteMany: (args: { where: { userId: string } }) => Promise<unknown> };
   playlist: { deleteMany: (args: { where: { userId: string } }) => Promise<unknown> };
   userFeedback: { deleteMany: (args: { where: { userId: string } }) => Promise<unknown> };
+  userRecordingFeedback: { deleteMany: (args: { where: { userId: string } }) => Promise<unknown> };
   recommendationEvent: { deleteMany: (args: { where: { userId: string } }) => Promise<unknown> };
   recommendationRequest: { deleteMany: (args: { where: { userId: string } }) => Promise<unknown> };
 };
@@ -32,6 +33,7 @@ export async function purgeUserData(tx: PurgeTx, userId: string): Promise<void> 
   await tx.userFeedback.deleteMany({ where: { userId } });
   await tx.recommendationEvent.deleteMany({ where: { userId } });
   await tx.recommendationRequest.deleteMany({ where: { userId } });
+  await tx.userRecordingFeedback.deleteMany({ where: { userId } });
 }
 
 export function profileFromEvent(event: WebhookEvent): ProfileSnapshot | null {

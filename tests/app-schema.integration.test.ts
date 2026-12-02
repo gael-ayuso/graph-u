@@ -49,20 +49,233 @@ describe.skipIf(!connectionString)("application schema against PostgreSQL", () =
     expect(rows[0].status).toBe("PENDING");
   });
 
+  it("supports all RecommendationStatus values on insert and update", async () => {
+    const statuses = ["PENDING", "COMPLETED", "INSUFFICIENT_DATA", "FAILED"] as const;
+    const insertedIds: string[] = [];
+
+    for (const status of statuses) {
+      const id = randomUUID();
+      insertedIds.push(id);
+      await db.query(
+        `INSERT INTO app.recommendation_request (id, "userId", "modelId", status) VALUES ($1, $2, $3, $4)`,
+        [id, userId, modelId, status],
+      );
+    }
+
+    const { rows: insertedRows } = await db.query(
+      `SELECT id, status FROM app.recommendation_request WHERE id = ANY($1::text[])`,
+      [insertedIds],
+    );
+    const insertedById = new Map(insertedRows.map((row) => [row.id, row.status]));
+    statuses.forEach((status, index) => {
+      expect(insertedById.get(insertedIds[index])).toBe(status);
+    });
+
+    for (const nextStatus of ["COMPLETED", "INSUFFICIENT_DATA", "FAILED", "PENDING"] as const) {
+      await db.query(
+        `UPDATE app.recommendation_request SET status = $1 WHERE id = $2`,
+        [nextStatus, requestId],
+      );
+      const { rows } = await db.query(
+        `SELECT status FROM app.recommendation_request WHERE id = $1`,
+        [requestId],
+      );
+      expect(rows[0].status).toBe(nextStatus);
+    }
+  });
+
+  it("enforces RecommendationRequest.idempotencyKey uniqueness, owner isolation, null compatibility, and non-blank check", async () => {
+    // Multiple NULL idempotencyKey rows are allowed for the same user.
+    const nullReqA = randomUUID();
+    const nullReqB = randomUUID();
+    await db.query(
+      `INSERT INTO app.recommendation_request (id, "userId", "modelId", "idempotencyKey")
+       VALUES ($1, $3, $4, NULL), ($2, $3, $4, NULL)`,
+      [nullReqA, nullReqB, userId, modelId],
+    );
+    const { rows: nullRows } = await db.query(
+      `SELECT count(*)::int AS count FROM app.recommendation_request WHERE "userId" = $1 AND "idempotencyKey" IS NULL`,
+      [userId],
+    );
+    expect(nullRows[0].count).toBeGreaterThanOrEqual(3);
+
+    // Non-null idempotencyKey must be unique per user, but another user may reuse the same key.
+    const sharedKey = `req-key-${randomUUID()}`;
+    await db.query(
+      `INSERT INTO app.recommendation_request (id, "userId", "modelId", "idempotencyKey")
+       VALUES ($1, $2, $3, $4)`,
+      [randomUUID(), userId, modelId, sharedKey],
+    );
+    await db.query(
+      `INSERT INTO app.recommendation_request (id, "userId", "modelId", "idempotencyKey")
+       VALUES ($1, $2, $3, $4)`,
+      [randomUUID(), otherUserId, modelId, sharedKey],
+    );
+
+    await db.query("SAVEPOINT dup_idempotency_key");
+    await expect(
+      db.query(
+        `INSERT INTO app.recommendation_request (id, "userId", "modelId", "idempotencyKey")
+         VALUES ($1, $2, $3, $4)`,
+        [randomUUID(), userId, modelId, sharedKey],
+      ),
+    ).rejects.toMatchObject({ code: "23505" });
+    await db.query("ROLLBACK TO SAVEPOINT dup_idempotency_key");
+
+    // Empty or whitespace-only idempotencyKey values are rejected by check constraint.
+    for (const blankKey of ["", "   "]) {
+      await db.query("SAVEPOINT blank_idempotency_key");
+      await expect(
+        db.query(
+          `INSERT INTO app.recommendation_request (id, "userId", "modelId", "idempotencyKey")
+           VALUES ($1, $2, $3, $4)`,
+          [randomUUID(), userId, modelId, blankKey],
+        ),
+      ).rejects.toMatchObject({ code: "23514" });
+      await db.query("ROLLBACK TO SAVEPOINT blank_idempotency_key");
+    }
+  });
+
   it("rejects duplicate favorites for one user but permits another user", async () => {
     const recordingId = randomUUID();
     await db.query(`INSERT INTO app.user_favorite_recording (id, "userId", "recordingId") VALUES ($1, $3, $5), ($2, $4, $5)`, [randomUUID(), randomUUID(), userId, otherUserId, recordingId]);
     await expect(db.query(`INSERT INTO app.user_favorite_recording (id, "userId", "recordingId") VALUES ($1, $2, $3)`, [randomUUID(), userId, recordingId])).rejects.toMatchObject({ code: "23505" });
   });
 
+  it("rejects duplicate favorite artists for one user but permits another user", async () => {
+    const artistId = randomUUID();
+    await db.query(
+      `INSERT INTO app.user_favorite_artist (id, "userId", "artistId")
+       VALUES ($1, $3, $5), ($2, $4, $5)`,
+      [randomUUID(), randomUUID(), userId, otherUserId, artistId],
+    );
+    await expect(
+      db.query(
+        `INSERT INTO app.user_favorite_artist (id, "userId", "artistId") VALUES ($1, $2, $3)`,
+        [randomUUID(), userId, artistId],
+      ),
+    ).rejects.toMatchObject({ code: "23505" });
+  });
+
+  it("rejects duplicate recordings within the same playlist but permits another playlist", async () => {
+    const playlistA = randomUUID();
+    const playlistB = randomUUID();
+    const recordingId = randomUUID();
+    await db.query(
+      `INSERT INTO app.playlist (id, "userId", name, "updatedAt")
+       VALUES ($1, $3, 'Mix A', now()), ($2, $3, 'Mix B', now())`,
+      [playlistA, playlistB, userId],
+    );
+    await db.query(
+      `INSERT INTO app.playlist_track (id, "playlistId", "recordingId", position)
+       VALUES ($1, $3, $5, 0), ($2, $4, $5, 0)`,
+      [randomUUID(), randomUUID(), playlistA, playlistB, recordingId],
+    );
+    await expect(
+      db.query(
+        `INSERT INTO app.playlist_track (id, "playlistId", "recordingId", position)
+         VALUES ($1, $2, $3, 1)`,
+        [randomUUID(), playlistA, recordingId],
+      ),
+    ).rejects.toMatchObject({ code: "23505" });
+  });
+
   it("rejects feedback by a user who does not own the request", async () => {
     await expect(db.query(`INSERT INTO app.user_feedback (id, "userId", "requestId", "resultId", value, "updatedAt") VALUES ($1, $2, $3, $4, 'LIKE', now())`, [randomUUID(), otherUserId, requestId, resultId])).rejects.toMatchObject({ code: "23503" });
+  });
+
+  it("rejects a recommendation event created by another user on someone else's request", async () => {
+    await expect(
+      db.query(
+        `INSERT INTO app.recommendation_event (id, "userId", "requestId", "resultId", type)
+         VALUES ($1, $2, $3, $4, 'view')`,
+        [randomUUID(), otherUserId, requestId, resultId],
+      ),
+    ).rejects.toMatchObject({ code: "23503" });
   });
 
   it("rejects an event attaching a result from a different request", async () => {
     const otherRequestId = randomUUID();
     await db.query(`INSERT INTO app.recommendation_request (id, "userId", "modelId") VALUES ($1, $2, $3)`, [otherRequestId, userId, modelId]);
     await expect(db.query(`INSERT INTO app.recommendation_event (id, "userId", "requestId", "resultId", type) VALUES ($1, $2, $3, $4, 'play')`, [randomUUID(), userId, otherRequestId, resultId])).rejects.toMatchObject({ code: "23503" });
+  });
+
+  it("rejects feedback attaching a result from a different request", async () => {
+    const otherRequestId = randomUUID();
+    await db.query(
+      `INSERT INTO app.recommendation_request (id, "userId", "modelId") VALUES ($1, $2, $3)`,
+      [otherRequestId, userId, modelId],
+    );
+    await expect(
+      db.query(
+        `INSERT INTO app.user_feedback (id, "userId", "requestId", "resultId", value, "updatedAt")
+         VALUES ($1, $2, $3, $4, 'LIKE', now())`,
+        [randomUUID(), userId, otherRequestId, resultId],
+      ),
+    ).rejects.toMatchObject({ code: "23503" });
+  });
+
+  it("rejects duplicate user feedback for the same (userId, resultId)", async () => {
+    await db.query(
+      `INSERT INTO app.user_feedback (id, "userId", "requestId", "resultId", value, "updatedAt")
+       VALUES ($1, $2, $3, $4, 'LIKE', now())`,
+      [randomUUID(), userId, requestId, resultId],
+    );
+    await expect(
+      db.query(
+        `INSERT INTO app.user_feedback (id, "userId", "requestId", "resultId", value, "updatedAt")
+         VALUES ($1, $2, $3, $4, 'DISLIKE', now())`,
+        [randomUUID(), userId, requestId, resultId],
+      ),
+    ).rejects.toMatchObject({ code: "23505" });
+  });
+
+  it("projects FEEDBACK events into user_recording_feedback via trigger and cascades on user deletion", async () => {
+    const { rows: resultRows } = await db.query(
+      `SELECT "recordingId" FROM app.recommendation_result WHERE id = $1`,
+      [resultId],
+    );
+    const recordingId: string = resultRows[0].recordingId;
+
+    await db.query(
+      `INSERT INTO app.recommendation_event (id, "userId", "requestId", "resultId", type, metadata)
+       VALUES ($1, $2, $3, $4, 'FEEDBACK', '{"value":"LIKE"}'::jsonb)`,
+      [randomUUID(), userId, requestId, resultId],
+    );
+    let projected = await db.query(
+      `SELECT value FROM app.user_recording_feedback WHERE "userId" = $1 AND "recordingId" = $2`,
+      [userId, recordingId],
+    );
+    expect(projected.rows).toEqual([{ value: "LIKE" }]);
+
+    await db.query(
+      `INSERT INTO app.recommendation_event (id, "userId", "requestId", "resultId", type, metadata)
+       VALUES ($1, $2, $3, $4, 'FEEDBACK', '{"value":"DISLIKE"}'::jsonb)`,
+      [randomUUID(), userId, requestId, resultId],
+    );
+    projected = await db.query(
+      `SELECT value FROM app.user_recording_feedback WHERE "userId" = $1 AND "recordingId" = $2`,
+      [userId, recordingId],
+    );
+    expect(projected.rows).toEqual([{ value: "DISLIKE" }]);
+
+    await db.query(
+      `INSERT INTO app.recommendation_event (id, "userId", "requestId", "resultId", type, metadata)
+       VALUES ($1, $2, $3, $4, 'FEEDBACK', '{"value":null}'::jsonb)`,
+      [randomUUID(), userId, requestId, resultId],
+    );
+    projected = await db.query(
+      `SELECT value FROM app.user_recording_feedback WHERE "userId" = $1 AND "recordingId" = $2`,
+      [userId, recordingId],
+    );
+    expect(projected.rows).toEqual([{ value: null }]);
+
+    await db.query(`DELETE FROM app.users WHERE id = $1`, [userId]);
+    const remaining = await db.query(
+      `SELECT count(*)::int AS count FROM app.user_recording_feedback WHERE "userId" = $1`,
+      [userId],
+    );
+    expect(remaining.rows[0].count).toBe(0);
   });
 
   it("rejects negative positions and rolls back a failed reorder", async () => {

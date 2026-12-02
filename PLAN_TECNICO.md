@@ -115,7 +115,7 @@ Medir grabaciones totales, tags/géneros propios útiles, valores vacíos y disp
 
 Construir fuera de las peticiones una matriz dispersa TF-IDF, vocabulario, mapa de filas a UUID y metadatos de versión. Publicar estos archivos como un conjunto consistente y atómico; una reconstrucción fallida no debe reemplazar una versión válida por datos incompletos.
 
-La herencia de etiquetas de artista o álbum es una alternativa pendiente de validar, no un requisito aprobado. Si la cobertura hace inviable el recomendador inicial, presentar evidencia antes de cambiar el enfoque.
+La publicación local contiene etiquetas propias utilizables para el 5,8 % de las grabaciones. En Similitud por etiquetas, una semilla sin etiquetas propias puede usar las de un álbum oficial vinculado o de un artista acreditado, en ese orden. Cada explicación identifica la entidad de origen. La matriz de candidatas sigue construyéndose con etiquetas propias.
 
 Las grabaciones sin tags siguen disponibles en búsqueda y biblioteca. Ante semillas sin información suficiente, devolver un estado explícito sin inventar similitud.
 
@@ -147,7 +147,7 @@ Reunir candidatos aportados por tags, grafo y escuchas. No exigir que una canci�
 
 Los pesos serán no negativos y sumarán 1 cuando se combine el conjunto completo de señales. No se fijan porcentajes definitivos: deberán elegirse y compararse mediante evaluación.
 
-Distinguir una señal ausente de una afinidad baja. Evaluar la política para señales faltantes, incluida la posible renormalización, antes de activar el híbrido. Esa política aún no está decidida.
+La estrategia ponderada optativa distingue ausencia de afinidad baja y redistribuye los pesos entre fuentes con candidatos una vez por solicitud. La política provisional se comprueba con casos controlados. La comparación de calidad y de pesos queda para la etapa 4. [Implementación y evidencia](backend/WEIGHTED_HYBRID.md).
 
 Registrar pesos, versiones, disponibilidad y contribución de cada señal para explicar y reproducir resultados. Incorporar diversificación de recomendaciones como parte de esta etapa.
 
@@ -156,6 +156,8 @@ Registrar pesos, versiones, disponibilidad y contribución de cada señal para e
 Analizar interacciones, favoritos y rechazos. Definir un protocolo reproducible para comparar algoritmos individuales y combinaciones de pesos en calidad, cobertura y diversidad; concretar métricas como Precision@K cuando se establezcan datos y metodología adecuados.
 
 Medir también latencia bajo volumen, hardware, carga y caché documentados. No confundir la validación integrada de las etapas 1 y 2 con la implementación de esta etapa completa.
+
+El [protocolo de evaluación](docs/EVALUACION_RECOMENDACIONES.md) documenta el análisis del historial y la comparación reproducible de estrategias y pesos.
 
 ## 10. Contratos y fallos
 

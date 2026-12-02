@@ -6,11 +6,15 @@ import { GET as getPlaylists } from "@/app/api/me/playlists/route";
 import { GET as getRecommendation } from "@/app/api/me/recommendations/[requestId]/route";
 import { GET as getRecommendationEvaluations } from "@/app/api/me/recommendations/[requestId]/evaluations/route";
 import { GET as getRecommendationEvents } from "@/app/api/me/recommendations/[requestId]/events/route";
+import { POST as getRecordingFeedback } from "@/app/api/me/recommendation-feedback/route";
+import { POST as generateRecommendations } from "@/app/api/recommendations/route";
+import { PUT as voteOnResult } from "@/app/api/me/recommendations/[requestId]/feedback/route";
 import { GET as getRecommendationFeedback } from "@/app/api/me/recommendations/[requestId]/feedback/route";
 import { GET as getRecommendationResults } from "@/app/api/me/recommendations/[requestId]/results/route";
 import { GET as getRecommendationSeeds } from "@/app/api/me/recommendations/[requestId]/seeds/route";
 import { GET as getRecommendations } from "@/app/api/me/recommendations/route";
 import { getDb } from "@/lib/db";
+import { buildExplorationResponse, makeSong } from "@/tests/fixtures/recommendation-exploration";
 
 const { getCurrentUserProfile } = vi.hoisted(() => ({ getCurrentUserProfile: vi.fn() }));
 vi.mock("@/lib/users/current-user", () => ({ getCurrentUserProfile }));
@@ -158,5 +162,67 @@ describe.skipIf(!testDatabaseUrl)("application GET routes against the opt-in tes
       recommendationContext(fixtures.bobRequestId),
     );
     expect(foreignResponse.status).toBe(404);
+  });
+
+  it("applies and undoes feedback across batches without sharing it with another account", async () => {
+    const recordingId = randomUUID();
+    const freshRecordingId = randomUUID();
+    const otherRequestId = randomUUID();
+    const firstResultId = randomUUID();
+    const secondResultId = randomUUID();
+    await db.recommendationRequest.create({
+      data: { id: otherRequestId, userId: fixtures.aliceId, modelId: fixtures.modelId },
+    });
+    await db.recommendationResult.createMany({ data: [
+      { id: firstResultId, requestId: fixtures.aliceRequestId, recordingId, rank: 2, score: 0.8 },
+      { id: secondResultId, requestId: otherRequestId, recordingId, rank: 1, score: 0.7 },
+    ] });
+
+    const jsonRequest = (path: string, method: string, body: unknown) =>
+      new Request("http://localhost" + path, {
+        method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+    const vote = (requestId: string, resultId: string, value: "DISLIKE" | null) => voteOnResult(
+      jsonRequest("/api/me/recommendations/" + requestId + "/feedback", "PUT", { resultId, value }),
+      recommendationContext(requestId),
+    );
+    const currentVotes = () => getRecordingFeedback(
+      jsonRequest("/api/me/recommendation-feedback", "POST", { recordingIds: [recordingId] }),
+    );
+    const engine = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, options) => {
+      const exclusions: string[] = JSON.parse(String(options?.body)).rejectedRecordingIds ?? [];
+      const id = exclusions.includes(recordingId) ? freshRecordingId : recordingId;
+      return Response.json(buildExplorationResponse({
+        seeds: [makeSong(1, { id: fixtures.aliceSeedId })],
+        recommendations: [{ song: makeSong(2, { id }), artistId: randomUUID(),
+          reasons: [{ seedId: fixtures.aliceSeedId, score: 1, sharedTags: ["rock"], signals: [] }] }],
+      }));
+    });
+    const generate = async () => {
+      const response = await generateRecommendations(jsonRequest("/api/recommendations", "POST", { seeds: [fixtures.aliceSeedId] }));
+      expect(response.status).toBe(200);
+      return (await response.json()).recommendations[0].song.id;
+    };
+
+    try {
+      getCurrentUserProfile.mockResolvedValue({ id: fixtures.aliceId });
+      expect((await vote(fixtures.aliceRequestId, firstResultId, "DISLIKE")).status).toBe(200);
+      expect((await vote(otherRequestId, secondResultId, "DISLIKE")).status).toBe(200);
+      expect(await (await currentVotes()).json()).toEqual({ votes: { [recordingId]: "DISLIKE" } });
+      expect(await generate()).toBe(freshRecordingId);
+
+      getCurrentUserProfile.mockResolvedValue({ id: fixtures.bobId });
+      expect((await vote(otherRequestId, secondResultId, null)).status).toBe(404);
+      expect(await (await currentVotes()).json()).toEqual({ votes: { [recordingId]: null } });
+      expect(await generate()).toBe(recordingId);
+
+      getCurrentUserProfile.mockResolvedValue({ id: fixtures.aliceId });
+      expect((await vote(otherRequestId, secondResultId, null)).status).toBe(200);
+      expect(await db.userFeedback.count({ where: { userId: fixtures.aliceId, resultId: firstResultId, value: "DISLIKE" } })).toBe(1);
+      expect(await (await currentVotes()).json()).toEqual({ votes: { [recordingId]: null } });
+      expect(await generate()).toBe(recordingId);
+    } finally {
+      engine.mockRestore();
+    }
   });
 });

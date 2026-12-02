@@ -572,6 +572,7 @@ describe("components/shared/app-navbar.tsx", () => {
 
     expect(hrefs).toEqual([
       "/explorar",
+      "/catalogo",
       "/favoritos",
       "/playlists",
       "/perfil",
@@ -633,6 +634,7 @@ describe("components/shared/app-navbar.tsx", () => {
     );
     expect(mobileHrefs).toEqual([
       "/explorar",
+      "/catalogo",
       "/favoritos",
       "/playlists",
       "/perfil",

@@ -74,6 +74,7 @@ def isolate_external_sources(monkeypatch):
 
     monkeypatch.setattr(mb, "_get", forbid)
     monkeypatch.setattr(mb, "_lastfm", forbid)
+    monkeypatch.setattr(mb, "resolve_recording_ids", lambda ids, **_: {mbid: mbid for mbid in ids})
     monkeypatch.setattr(mb, "is_local_db_active", lambda force=False: False)
     monkeypatch.setattr(mb.mb_db, "is_active", lambda _dsn: False)
     monkeypatch.setattr(psycopg, "connect", forbid)

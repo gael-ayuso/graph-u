@@ -53,6 +53,7 @@ describe("T3 SSR hydration without window or browser storage", () => {
     expect(capturedState).toEqual({
       id: null,
       revision: 0,
+      strategy: "hybrid",
       originals: [],
       songsById: {},
       batches: [],

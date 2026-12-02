@@ -14,7 +14,11 @@ import {
 
 const { getCurrentUserProfile, getDb, db, tx } = vi.hoisted(() => {
   const txMock = {
+    $queryRaw: vi.fn(),
+    recommendationModel: { upsert: vi.fn() },
+    recommendationRequest: { create: vi.fn() },
     userFeedback: { upsert: vi.fn(), deleteMany: vi.fn() },
+    userRecordingFeedback: { upsert: vi.fn() },
     userFavoriteRecording: { upsert: vi.fn(), deleteMany: vi.fn() },
     recommendationEvent: { create: vi.fn() },
   };
@@ -23,8 +27,8 @@ const { getCurrentUserProfile, getDb, db, tx } = vi.hoisted(() => {
     getDb: vi.fn(),
     tx: txMock,
     db: {
-      recommendationModel: { upsert: vi.fn() },
-      recommendationRequest: { create: vi.fn() },
+      recommendationModel: txMock.recommendationModel,
+      recommendationRequest: txMock.recommendationRequest,
       recommendationResult: { findFirst: vi.fn(), findMany: vi.fn() },
       userFavoriteRecording: { findMany: vi.fn(), deleteMany: vi.fn() },
       $transaction: vi.fn(),
@@ -95,6 +99,8 @@ describe("recommendation-actions and public mutation/query routes", () => {
     db.userFavoriteRecording.deleteMany.mockResolvedValue({ count: 1 });
     db.$transaction.mockImplementation(async (callback: (client: typeof tx) => Promise<unknown>) => callback(tx));
 
+    tx.$queryRaw.mockResolvedValue([{ id: ownerId }]);
+    tx.userRecordingFeedback.upsert.mockResolvedValue({});
     tx.userFeedback.upsert.mockResolvedValue({ id: "fb-1" });
     tx.userFeedback.deleteMany.mockResolvedValue({ count: 1 });
     tx.userFavoriteRecording.upsert.mockResolvedValue({ id: "fav-1" });
@@ -210,7 +216,7 @@ describe("recommendation-actions and public mutation/query routes", () => {
       expect(db.userFavoriteRecording.deleteMany).not.toHaveBeenCalled();
 
       // Uppercase UUIDs should normalize to lowercase when querying
-      db.recommendationResult.findFirst.mockResolvedValueOnce({ id: resultId });
+      db.recommendationResult.findFirst.mockResolvedValueOnce({ recordingId });
       const normalized = await putRecommendationFeedback(
         jsonRequest(`/api/me/recommendations/${requestId.toUpperCase()}/feedback`, "PUT", {
           resultId: resultId.toUpperCase(),
@@ -221,7 +227,7 @@ describe("recommendation-actions and public mutation/query routes", () => {
       expect(normalized.status).toBe(200);
       expect(db.recommendationResult.findFirst).toHaveBeenCalledWith({
         where: { id: resultId, requestId, request: { userId: ownerId } },
-        select: { id: true },
+        select: { recordingId: true },
       });
     });
 
@@ -267,7 +273,7 @@ describe("recommendation-actions and public mutation/query routes", () => {
       expect(await response.json()).toEqual({ error: "Recurso no encontrado." });
       expect(db.recommendationResult.findFirst).toHaveBeenCalledWith({
         where: { id: resultId, requestId, request: { userId: ownerId } },
-        select: { id: true },
+        select: { recordingId: true },
       });
       expect(db.$transaction).not.toHaveBeenCalled();
     });
@@ -292,7 +298,7 @@ describe("recommendation-actions and public mutation/query routes", () => {
 
   describe("PUT /api/me/recommendations/[requestId]/feedback", () => {
     it("upserts LIKE, changes to DISLIKE, removes on null, and records FEEDBACK events in a transaction", async () => {
-      db.recommendationResult.findFirst.mockResolvedValue({ id: resultId });
+      db.recommendationResult.findFirst.mockResolvedValue({ recordingId });
 
       // 1) Create / upsert LIKE
       const likeRes = await putRecommendationFeedback(
@@ -337,6 +343,13 @@ describe("recommendation-actions and public mutation/query routes", () => {
       expect(clearRes.status).toBe(200);
       expect(await clearRes.json()).toEqual({ value: null });
       expect(db.$transaction).toHaveBeenCalledTimes(3);
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(3);
+      expect(tx.userRecordingFeedback.upsert.mock.calls.map(([args]) => args)).toEqual(
+        ["LIKE", "DISLIKE", null].map((value) => ({
+          where: { userId_recordingId: { userId: ownerId, recordingId } },
+          create: { userId: ownerId, recordingId, value }, update: { value },
+        })),
+      );
       expect(tx.userFeedback.upsert).toHaveBeenCalledTimes(2);
       expect(tx.userFeedback.deleteMany).toHaveBeenCalledWith({
         where: { userId: ownerId, resultId, requestId },
@@ -408,9 +421,10 @@ describe("recommendation-actions and public mutation/query routes", () => {
       expect(response.status).toBe(200);
       expect(response.headers.get("cache-control")).toBe("private, no-store");
       expect(await response.json()).toEqual({ saved: false });
-      expect(db.userFavoriteRecording.deleteMany).toHaveBeenCalledWith({
+      expect(tx.userFavoriteRecording.deleteMany).toHaveBeenCalledWith({
         where: { userId: ownerId, recordingId },
       });
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
     });
   });
 

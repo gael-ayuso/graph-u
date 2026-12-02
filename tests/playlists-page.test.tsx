@@ -91,6 +91,7 @@ const {
     return {
       cache,
       getQueryData,
+      getQueryState: vi.fn(() => ({ status: "success" })),
       setQueryData,
       cancelQueries,
       invalidateQueries,
@@ -172,11 +173,13 @@ vi.mock("@tanstack/react-query", async () => {
     useQueryClient: () => queryClient,
     useQuery: <TData,>(options: {
       queryKey: readonly unknown[];
-      queryFn: () => Promise<TData>;
+      queryFn: (context: { signal: AbortSignal }) => Promise<TData>;
       enabled?: boolean;
+      initialData?: TData;
     }) => {
       const enabled = options.enabled ?? true;
       const keyStr = JSON.stringify(options.queryKey);
+      if (!queryClient.cache.has(keyStr) && options.initialData !== undefined) queryClient.cache.set(keyStr, options.initialData);
       const queryFnRef = useRef(options.queryFn);
       queryFnRef.current = options.queryFn;
 
@@ -192,7 +195,7 @@ vi.mock("@tanstack/react-query", async () => {
       }
 
       const runFetch = () => {
-        if (!enabled) return Promise.resolve();
+        if (!enabled) return Promise.resolve({ isSuccess: false });
         const requestKey = keyStr;
         if (!queryClient.cache.has(requestKey)) {
           stateRef.current.status = "loading";
@@ -201,19 +204,21 @@ vi.mock("@tanstack/react-query", async () => {
         setTick((t) => t + 1);
 
         return queryFnRef
-          .current()
+          .current({ signal: new AbortController().signal })
           .then((result) => {
             if (stateRef.current.keyStr !== requestKey) return;
             queryClient.cache.set(requestKey, result);
             stateRef.current.status = "success";
             stateRef.current.error = null;
             setTick((t) => t + 1);
+            return { isSuccess: true };
           })
           .catch((error: unknown) => {
             if (stateRef.current.keyStr !== requestKey) return;
             stateRef.current.status = "error";
             stateRef.current.error = error;
             setTick((t) => t + 1);
+            return { isSuccess: false };
           });
       };
 
@@ -694,6 +699,7 @@ describe("app/playlists/[id]/page.tsx", () => {
     );
     pendingTracks.resolve(
       jsonResponse({
+        playlistVersion: 1,
         items: [],
         pagination: { limit: 100, offset: 0, hasMore: false, nextOffset: null },
       }),
@@ -736,6 +742,7 @@ describe("app/playlists/[id]/page.tsx", () => {
       const url = String(input);
       if (url.includes("/tracks")) {
         return jsonResponse({
+          playlistVersion: 1,
           items: [],
           pagination: { limit: 100, offset: 0, hasMore: false, nextOffset: null },
         });
@@ -802,6 +809,7 @@ describe("app/playlists/[id]/page.tsx", () => {
       }
       if (url.startsWith(`/api/me/playlists/${PLAYLIST_ID_1}/tracks?`) && method === "GET") {
         return jsonResponse({
+          playlistVersion: playlistState.version,
           items: [...tracksState],
           pagination: { limit: 100, offset: 0, hasMore: false, nextOffset: null },
         });
@@ -1022,6 +1030,7 @@ describe("app/playlists/[id]/page.tsx", () => {
       }
       if (url.startsWith(`/api/me/playlists/${PLAYLIST_ID_1}/tracks?`) && method === "GET") {
         return jsonResponse({
+          playlistVersion: serverVersion,
           items: [...serverTracks],
           pagination: { limit: 100, offset: 0, hasMore: false, nextOffset: null },
         });

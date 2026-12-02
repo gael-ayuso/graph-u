@@ -113,6 +113,17 @@ describe("application query GET routes", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
   });
 
+  it("paginates playlists through offset 10,100 without truncating nextOffset", async () => {
+    db.playlist.findMany.mockResolvedValueOnce(Array.from({ length: 101 }, (_, index) => ({ id: `playlist-${index}` })));
+    const response = await getPlaylists(url("/api/me/playlists", "?limit=100&offset=10000"));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ pagination: { offset: 10000, hasMore: true, nextOffset: 10100 } });
+    db.playlist.findMany.mockResolvedValueOnce([{ id: "after-boundary" }]);
+    const next = await getPlaylists(url("/api/me/playlists", "?limit=100&offset=10100"));
+    expect(next.status).toBe(200);
+    expect(await next.json()).toMatchObject({ items: [{ id: "after-boundary" }], pagination: { offset: 10100, hasMore: false } });
+  });
+
   it("returns last-page metadata for a custom limit and offset", async () => {
     db.playlist.findMany.mockResolvedValueOnce([{ id: "one" }, { id: "two" }]);
 

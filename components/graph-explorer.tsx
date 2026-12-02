@@ -14,6 +14,10 @@ import { RecommendationCoverage } from "@/components/recommendation-coverage";
 import { RecommendationActions, SavedRecommendationsPanel, useRecommendationLibrary } from "@/components/recommendation-library";
 import { useRecommendationExploration } from "@/components/recommendation-exploration-provider";
 import { BatchSelector, ExplorationBatches, ExplorationControls } from "@/components/exploration-batches";
+import { RelationExplorer } from "@/components/relation-explorer";
+import { guardVisNetwork, type VisNetworkLike } from "@/lib/guard-vis-network";
+export { guardVisNetwork } from "@/lib/guard-vis-network";
+export type { VisNetworkLike } from "@/lib/guard-vis-network";
 
 // vis-network usa window: se carga solo en el navegador.
 const VisGraph = dynamic(() => import("react-vis-graph-wrapper"), {
@@ -21,40 +25,9 @@ const VisGraph = dynamic(() => import("react-vis-graph-wrapper"), {
   loading: () => <LoadingState variant="graph" message="Cargando visualización del grafo..." />,
 });
 
-export type VisNetworkLike = {
-  renderer?: unknown;
-  redraw?: () => unknown;
-  setOptions?: (options: Options) => unknown;
-};
-
-const guardedNetworks = new WeakSet<object>();
-
-// react-vis-graph-wrapper puede invocar redraw() o setOptions() sobre una instancia
-// ya destruida (donde vis-network eliminó this.renderer) al redimensionar o recargar.
-export function guardVisNetwork(network: VisNetworkLike | null | undefined) {
-  if (!network || typeof network !== "object" || guardedNetworks.has(network)) return;
-  guardedNetworks.add(network);
-
-  if (typeof network.redraw === "function") {
-    const originalRedraw = network.redraw.bind(network);
-    network.redraw = () => {
-      if (!network.renderer) return;
-      return originalRedraw();
-    };
-  }
-
-  if (typeof network.setOptions === "function") {
-    const originalSetOptions = network.setOptions.bind(network);
-    network.setOptions = (options: Options) => {
-      if (!network.renderer) return;
-      return originalSetOptions(options);
-    };
-  }
-}
-
 // Paleta Gruvbox Dark de DESIGN.md.
 const COLORS = { seed: "#fabd2f", tag: "#8ec07c", signal: "#83a598", artist: "#fe8019", song: "#b8bb26", status: "#ebdbb2", ink: "#282828", cream: "#ebdbb2", olive: "#665c54" };
-const LEGEND: [GraphNode["type"], string][] = [["seed", "Tu canción"], ["tag", "Etiqueta"], ["signal", "Last.fm / colaboración"], ["artist", "Artista"], ["song", "Recomendada"], ["status", "Sin resultados"]];
+const LEGEND: [GraphNode["type"], string][] = [["seed", "Tu canción"], ["tag", "Etiqueta"], ["signal", "Señal musical"], ["artist", "Artista"], ["song", "Recomendada"], ["status", "Sin resultados"]];
 
 function percent(score?: number) {
   return score === undefined ? "" : `${Math.round(score * 100)}% parecido`;
@@ -406,7 +379,7 @@ export function GraphExplorer() {
   return <>
     <ExplorationControls saved={saved ?? []} />
     <BatchSelector />
-    {state.batches.length > 0 && <section id="graph-panel" className="song-panel graph-panel" aria-labelledby="graph-title" aria-busy={!!state.pending}>
+    {state.batches.length > 0 && (batch?.response.relationGraph ? <RelationExplorer key={batch.id} batch={batch} /> : <section id="graph-panel" className="song-panel graph-panel" aria-labelledby="graph-title" aria-busy={!!state.pending}>
       <div className="song-panel-header">
         <h2 id="graph-title">{batch ? "Detalle de tanda" : "Exploración completa"}</h2>
         <ul className="graph-legend">{LEGEND.filter(([type]) => batch || type === "seed" || type === "song").map(([type, label]) => <li key={type}><span style={{ background: COLORS[type] }} aria-hidden="true" />{label}</li>)}</ul>
@@ -488,7 +461,7 @@ export function GraphExplorer() {
       </> : <p className="song-empty">No hay nodos para mostrar.</p>}
       {data && <RecommendationCoverage results={data.seedResults} seeds={seeds} />}
       <p className="search-footnote" aria-live="polite">{selectedDetail ? <>{selectedDetail.label}{selectedDetail.detail && ` · ${selectedDetail.detail}`}{selectedDetail.score !== undefined && ` · ${percent(selectedDetail.score)}`}{reasonText.length > 0 && ` · conectado por ${reasonText.join(", ")}`}</> : selectedSummary ? <>{selectedSummary.song.title} · {selectedSummary.song.artist}{selectedSummary.batchId ? ` · Tanda ${state.batches.findIndex((entry) => entry.id === selectedSummary.batchId) + 1}` : " · canción inicial"}</> : batch ? "Sigue las flechas para explorar las razones de esta tanda." : "Selecciona un nodo en el grafo para resaltar su recorrido."}</p>
-    </section>}
+    </section>)}
     <ExplorationBatches />
     <SavedRecommendationsPanel />
   </>;

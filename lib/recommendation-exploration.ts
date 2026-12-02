@@ -5,20 +5,24 @@ export const EXPLORATION_CAP = 200;
 export const SELECTION_CAP = 10;
 const SESSION_STORAGE_PREFIX = "graphu.exploration.v1:";
 export type ExplorationSong = { song: Song; artistId: string | null; batchId: string | null };
-export type ExplorationRequest = { kind: "start" | "expand" | "alternatives"; seeds: Song[]; excludeArtists: string[]; excludeRecordings: string[]; excludeVersions: ExcludedVersion[]; limit: number };
-export type ExplorationBatch = { id: string; inputs: Song[]; originBatchIds: string[]; newSongIds: string[]; response: RecommendationResponse; requestId?: string };
-export type ExplorationAttempt = { request: ExplorationRequest; response?: RecommendationResponse; error?: string };
-export type ExplorationState = { id: string | null; revision: number; originals: Song[]; songsById: Record<string, ExplorationSong>; batches: ExplorationBatch[]; selectedIds: string[]; focusedBatchId: string | null; pending: ExplorationRequest | null; lastAttempt: ExplorationAttempt | null };
-export const initialExplorationState = (): ExplorationState => ({ id: null, revision: 0, originals: [], songsById: {}, batches: [], selectedIds: [], focusedBatchId: null, pending: null, lastAttempt: null });
+export type SeedSource = { type: "favoriteRecording" | "like" } | { type: "favoriteArtist"; artistId: string };
+export type ResolvedSeed = { recordingId: string; song: Song; sources: SeedSource[] };
+export type ExplorationResponse = RecommendationResponse & { resolvedSeeds?: ResolvedSeed[]; diagnostics?: { catalogFailures: string[]; artistsWithoutEligibleRecording: string[]; artistsSearchLimited?: string[] } };
+export type RecommendationStrategy = "hybrid" | "tfidf_cosine" | "graph_pagerank" | "weighted_hybrid";
+export type ExplorationRequest = { kind: "start" | "expand" | "alternatives"; source?: "favorites"; strategy?: RecommendationStrategy; idempotencyKey?: string; seeds: Song[]; excludeArtists: string[]; excludeRecordings: string[]; excludeVersions: ExcludedVersion[]; limit: number };
+export type ExplorationBatch = { id: string; inputs: Song[]; originBatchIds: string[]; newSongIds: string[]; response: ExplorationResponse; requestId?: string };
+export type ExplorationAttempt = { request: ExplorationRequest; response?: ExplorationResponse; error?: string };
+export type ExplorationState = { id: string | null; revision: number; strategy: RecommendationStrategy; originals: Song[]; songsById: Record<string, ExplorationSong>; batches: ExplorationBatch[]; selectedIds: string[]; focusedBatchId: string | null; pending: ExplorationRequest | null; lastAttempt: ExplorationAttempt | null };
+export const initialExplorationState = (): ExplorationState => ({ id: null, revision: 0, strategy: "hybrid", originals: [], songsById: {}, batches: [], selectedIds: [], focusedBatchId: null, pending: null, lastAttempt: null });
 export type ExplorationAction =
   | { type: "begin"; request: ExplorationRequest }
-  | { type: "complete"; request: ExplorationRequest; response: RecommendationResponse; id: string; batchId: string }
+  | { type: "complete"; request: ExplorationRequest; response: ExplorationResponse; id: string; batchId: string }
   | { type: "failure"; request: ExplorationRequest; error: string; id: string }
   | { type: "select"; id: string; selected: boolean }
   | { type: "focus"; id: string | null }
   | { type: "cancel" } | { type: "reset" };
 
-type PersistedExploration = Pick<ExplorationState, "id" | "originals" | "songsById" | "batches" | "selectedIds" | "focusedBatchId">;
+type PersistedExploration = Pick<ExplorationState, "id" | "strategy" | "originals" | "songsById" | "batches" | "selectedIds" | "focusedBatchId">;
 
 function getSessionStorage(): Storage | null {
   if (typeof window === "undefined") return null;
@@ -136,6 +140,9 @@ function readPersistedExploration(scope: string): { state: ExplorationState; ser
         storage.removeItem(key);
         return null;
       }
+      if (batch.response.modelVersion === "weighted-hybrid-v1" || batch.response.strategy === "weighted_hybrid") {
+        validateExplorationResponse(batch.response, { kind: "start", strategy: "weighted_hybrid", seeds: batch.inputs as Song[], excludeArtists: [], excludeRecordings: [], excludeVersions: [], limit: 30 });
+      }
       for (const rec of recs) {
         if (
           !isPlainObject(rec)
@@ -162,6 +169,7 @@ function readPersistedExploration(scope: string): { state: ExplorationState; ser
       state: {
         ...initialExplorationState(),
         id,
+        strategy: parsed.strategy === "tfidf_cosine" || parsed.strategy === "graph_pagerank" || parsed.strategy === "weighted_hybrid" ? parsed.strategy : "hybrid",
         originals: frozenOriginals,
         songsById: validatedEntries,
         batches: validatedBatches,
@@ -192,6 +200,7 @@ function writePersistedExploration(scope: string, state: ExplorationState) {
     }
     const payload: PersistedExploration = {
       id: state.id,
+      strategy: state.strategy,
       originals: state.originals,
       songsById: state.songsById,
       batches: state.batches,
@@ -218,7 +227,7 @@ function clearPersistedExploration(scope: string) {
 function initialFrom(request: ExplorationRequest, id: string, previous: ExplorationState): ExplorationState {
   const originals = request.seeds.map((s) => Object.freeze({ ...s }));
   Object.freeze(originals);
-  return { ...initialExplorationState(), revision: previous.revision, id, originals, songsById: Object.fromEntries(originals.map((s) => [s.id, { song: s, artistId: null, batchId: null }])) };
+  return { ...initialExplorationState(), revision: previous.revision, strategy: request.strategy ?? "hybrid", id, originals, songsById: Object.fromEntries(originals.map((s) => [s.id, { song: s, artistId: null, batchId: null }])) };
 }
 export function explorationReducer(state: ExplorationState, action: ExplorationAction): ExplorationState {
   switch (action.type) {
@@ -233,14 +242,14 @@ export function explorationReducer(state: ExplorationState, action: ExplorationA
       return { ...state, selectedIds: action.selected ? [...state.selectedIds, action.id] : state.selectedIds.filter((id) => id !== action.id) };
     }
     case "failure": {
-      const base = action.request.kind === "start" && !state.batches.length ? initialFrom(action.request, action.id, state) : state;
+      const base = state;
       return { ...base, pending: null, lastAttempt: { request: action.request, error: action.error } };
     }
     case "complete": {
-      let base = action.request.kind === "start" && (!state.batches.length || action.response.recommendations.length > 0) ? initialFrom(action.request, action.id, state) : state;
+      let base = action.request.kind === "start" && action.request.seeds.length && action.response.recommendations.length > 0 ? initialFrom(action.request, action.id, state) : state;
       const lastAttempt = { request: action.request, response: action.response };
       const songsById = { ...base.songsById };
-      for (const result of action.response.seedResults) if (songsById[result.seedId] && result.artistId) songsById[result.seedId] = { ...songsById[result.seedId], artistId: result.artistId };
+      if (action.request.kind !== "start" || action.response.recommendations.length > 0) for (const result of action.response.seedResults) if (songsById[result.seedId] && result.artistId) songsById[result.seedId] = { ...songsById[result.seedId], artistId: result.artistId };
       if (!action.response.recommendations.length) return { ...base, songsById, pending: null, lastAttempt };
       for (const rec of action.response.recommendations) songsById[rec.song.id] = { song: rec.song, artistId: rec.artistId, batchId: action.batchId };
       const originBatchIds = [...new Set(action.request.seeds.map((s) => base.songsById[s.id]?.batchId).filter((id): id is string => !!id))];
@@ -255,9 +264,12 @@ export function remainingCapacity(state: ExplorationState) { return Math.max(0, 
 export function selectedSongs(state: ExplorationState): ExplorationSong[] { return state.selectedIds.map((id) => state.songsById[id]).filter(Boolean); }
 export type ExplorationTransport = (request: ExplorationRequest, signal: AbortSignal) => Promise<unknown>;
 export async function fetchExploration(request: ExplorationRequest, signal: AbortSignal): Promise<unknown> {
-  const response = await fetch("/api/recommendations", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body: JSON.stringify({ seeds: request.seeds.map((s) => s.id), excludeArtists: request.excludeArtists, excludeRecordings: request.excludeRecordings, excludeVersions: request.excludeVersions, maxResults: request.limit }) });
+  const response = await fetch("/api/recommendations", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body: JSON.stringify({ ...(request.source === "favorites" ? { source: "favorites" } : { seeds: request.seeds.map((s) => s.id) }), ...(request.strategy ? { strategy: request.strategy } : {}), ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}), excludeArtists: request.excludeArtists, excludeRecordings: request.excludeRecordings, excludeVersions: request.excludeVersions, maxResults: request.limit }) });
   const body = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(body?.error || "No se pudieron generar recomendaciones.");
+  if (!response.ok) {
+    if (body?.code === "TFIDF_LOCAL_CATALOG_REQUIRED" || body?.code === "RECOMMENDATION_LOCAL_CATALOG_REQUIRED") throw new Error("Esta consulta necesita el catálogo local para respetar tus rechazos. Inténtalo cuando vuelva a estar disponible.");
+    throw new Error(typeof body?.error === "string" && body.error ? body.error : "No se pudieron generar recomendaciones.");
+  }
   return body;
 }
 
@@ -322,19 +334,30 @@ export class ExplorationCoordinator {
   reset = () => { this.active?.controller.abort(); this.active = null; this.dispatch({ type: "reset" }); };
   select = (id: string, selected: boolean) => { try { this.dispatch({ type: "select", id: canonicalId(id), selected }); } catch { /* Invalid selection is ignored. */ } };
   focus = (id: string | null) => this.dispatch({ type: "focus", id });
-  start = (songs: Song[]) => this.run("start", songs);
+  start = (songs: Song[], strategy: RecommendationStrategy = "hybrid") => this.run("start", songs, undefined, undefined, strategy);
+  startFavorites = (strategy: RecommendationStrategy = "hybrid") => this.run("start", undefined, "favorites", undefined, strategy);
   expand = () => this.run("expand");
   alternatives = () => this.run("alternatives");
-  private async run(kind: ExplorationRequest["kind"], songs?: Song[]): Promise<boolean> {
+  retry = () => {
+    const attempt = this.state.lastAttempt;
+    if (!attempt) return Promise.resolve(false);
+    const request = attempt.request;
+    const selectionChanged = request.kind === "expand" && selectedSongs(this.state).map((entry) => entry.song.id).join(",") !== request.seeds.map((song) => song.id).join(",");
+    if (!attempt.error || selectionChanged) return this.run(request.kind, request.kind === "start" && !request.source ? request.seeds : undefined, request.source, undefined, request.strategy);
+    return this.run(request.kind, undefined, undefined, request);
+  };
+  private async run(kind: ExplorationRequest["kind"], songs?: Song[], source?: "favorites", retryRequest?: ExplorationRequest, strategy?: RecommendationStrategy): Promise<boolean> {
     if (!this.mounted || this.scope === "loading" || this.active) return false;
+    if ((source === "favorites" || retryRequest?.source === "favorites") && !this.scope.startsWith("user:")) return false;
     let seeds: Song[];
-    try { seeds = (kind === "start" ? (songs ?? []).slice(0, 10) : kind === "expand" ? selectedSongs(this.state).map((entry) => entry.song) : this.state.originals).map(canonicalSong); } catch { return false; }
-    if (!seeds.length || seeds.length > 10 || new Set(seeds.map((s) => s.id)).size !== seeds.length || (kind !== "start" && !this.state.id)) return false;
+    try { seeds = (retryRequest?.seeds ?? (kind === "start" ? (songs ?? []).slice(0, 10) : kind === "expand" ? selectedSongs(this.state).map((entry) => entry.song) : this.state.originals)).map(canonicalSong); } catch { return false; }
+    if ((!seeds.length && source !== "favorites" && retryRequest?.source !== "favorites") || seeds.length > 10 || new Set(seeds.map((s) => s.id)).size !== seeds.length || (kind !== "start" && !this.state.id)) return false;
     const entries = kind === "start" ? seeds.map((s) => ({ song: s, artistId: null, batchId: null })) : Object.values(this.state.songsById);
     const remaining = EXPLORATION_CAP - entries.length;
     if (remaining <= 0) return false;
     // The request limit is a capacity ceiling; the server applies the saved default.
-    const request: ExplorationRequest = freezeRequest({ kind, seeds: seeds.map((s) => ({ ...s })), excludeArtists: kind === "alternatives" ? [...new Set(entries.filter((entry) => entry.batchId && entry.artistId).map((entry) => entry.artistId!))] : [], excludeRecordings: entries.map((entry) => entry.song.id), excludeVersions: entries.filter((entry) => entry.artistId && entry.song.title.trim()).map((entry) => ({ artistId: entry.artistId!, title: entry.song.title })), limit: Math.min(30, remaining) });
+    const chosenStrategy = kind === "start" ? strategy ?? "hybrid" : this.state.strategy;
+    const request: ExplorationRequest = retryRequest ?? freezeRequest({ kind, ...(source ? { source } : {}), ...(chosenStrategy !== "hybrid" ? { strategy: chosenStrategy } : {}), ...(this.scope.startsWith("user:") ? { idempotencyKey: crypto.randomUUID() } : {}), seeds: seeds.map((s) => ({ ...s })), excludeArtists: kind === "alternatives" ? [...new Set(entries.filter((entry) => entry.batchId && entry.artistId).map((entry) => entry.artistId!))] : [], excludeRecordings: entries.map((entry) => entry.song.id), excludeVersions: entries.filter((entry) => entry.artistId && entry.song.title.trim()).map((entry) => ({ artistId: entry.artistId!, title: entry.song.title })), limit: Math.min(30, remaining) });
     const current = { controller: new AbortController(), revision: this.state.revision, scope: this.scope };
     this.active = current;
     const id = `exploration-${++this.serial}`;
@@ -347,7 +370,8 @@ export class ExplorationCoordinator {
       if (this.scope.startsWith("user:") && (!response.requestId || response.recommendations.some((rec) => !rec.resultId))) throw new Error("Faltan los identificadores de la tanda para tu cuenta.");
       if (!valid()) return false;
       this.active = null;
-      this.dispatch({ type: "complete", request, response, id, batchId: `batch-${++this.serial}` });
+      const effectiveRequest = request.source === "favorites" ? { ...request, seeds: response.resolvedSeeds!.map((seed) => seed.song) } : request;
+      this.dispatch({ type: "complete", request: effectiveRequest, response, id, batchId: `batch-${++this.serial}` });
       return true;
     } catch (failure) {
       if (!valid()) return false;

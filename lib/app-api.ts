@@ -51,22 +51,33 @@ function integerParam(params: URLSearchParams, name: string, fallback: number, m
   return number;
 }
 
-export function pagination(params: URLSearchParams) {
+type PaginationOptions = { maxOffset?: number };
+const PLAYLIST_MAX_OFFSET = 2_147_483_647;
+
+export function pagination(params: URLSearchParams, options: PaginationOptions = {}) {
   const limit = integerParam(params, "limit", 20, 1, 100);
-  const offset = integerParam(params, "offset", 0, 0, 10_000);
+  const offset = integerParam(params, "offset", 0, 0, options.maxOffset ?? 10_000);
   return { limit, offset, take: limit + 1, skip: offset };
 }
 
-export function pageResult<T>(rows: T[], page: ReturnType<typeof pagination>) {
+export function pageResult<T>(rows: T[], page: ReturnType<typeof pagination>, options: PaginationOptions = {}) {
   const hasMore = rows.length > page.limit;
   const nextOffset = page.offset + page.limit;
   return {
     items: rows.slice(0, page.limit),
     pagination: {
       limit: page.limit, offset: page.offset, hasMore,
-      nextOffset: hasMore && nextOffset <= 10_000 ? nextOffset : null,
+      nextOffset: hasMore && nextOffset <= (options.maxOffset ?? 10_000) ? nextOffset : null,
     },
   };
+}
+
+export function playlistPagination(params: URLSearchParams) {
+  return pagination(params, { maxOffset: PLAYLIST_MAX_OFFSET });
+}
+
+export function playlistPageResult<T>(rows: T[], page: ReturnType<typeof pagination>) {
+  return pageResult(rows, page, { maxOffset: PLAYLIST_MAX_OFFSET });
 }
 
 export function resourceId(value: string) {

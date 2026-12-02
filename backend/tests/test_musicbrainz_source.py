@@ -1,9 +1,12 @@
 """Pruebas de selección de fuente de MusicBrainz (DB local activa vs respaldo API pública)."""
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import psycopg
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import musicbrainz as mb
@@ -122,3 +125,53 @@ def test_falls_back_to_api_when_local_db_fails_mid_query(monkeypatch) -> None:
     assert [s["id"] for s in songs] == ["id-api"]
     assert api_calls == ["/recording"]
     assert mb.is_local_db_active() is False
+
+
+@pytest.mark.parametrize("transition", ["query-failure", "health-probe"])
+def test_catalog_failover_publishes_source_and_revision_atomically(monkeypatch, transition):
+    _clear_caches()
+    dsn = "postgresql://localhost/source_fixture"
+    monkeypatch.setenv("MUSICBRAINZ_DATABASE_URL", dsn)
+    monkeypatch.setattr(mb.mb_db, "is_active", lambda _: True)
+    assert mb.active_source() == "local_db"
+    original_revision = mb.catalog_source_revision()
+    monkeypatch.setattr(mb.mb_db, "is_active", lambda _: False)
+
+    publication_started = Barrier(2, timeout=5)
+    finish_publication = Barrier(2, timeout=5)
+    log_source = mb._log_source
+    paused = False
+
+    def pause_before_revision(source):
+        nonlocal paused
+        if source == "public_api" and not paused:
+            paused = True
+            publication_started.wait()
+            finish_publication.wait()
+        log_source(source)
+
+    def change_source():
+        if transition == "query-failure":
+            mb._mark_local_db_inactive(dsn)
+        else:
+            assert mb.is_local_db_active(force=True) is False
+
+    monkeypatch.setattr(mb, "_log_source", pause_before_revision)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        writer = executor.submit(change_source)
+        publication_started.wait()
+        held_by_writer = []
+        try:
+            # Neither reader can enter while the publisher is between the cache and revision writes.
+            for lock in (mb._db_lock, mb._source_epoch_lock):
+                acquired = lock.acquire(blocking=False)
+                held_by_writer.append(not acquired)
+                if acquired:
+                    lock.release()
+        finally:
+            finish_publication.wait()
+        writer.result(timeout=5)
+
+    assert held_by_writer == [True, True]
+    assert mb.active_source() == "public_api"
+    assert mb.catalog_source_revision() == original_revision + 1

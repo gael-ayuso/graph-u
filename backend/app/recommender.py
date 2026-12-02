@@ -50,7 +50,8 @@ def rank(seeds: list[Tags], candidates: list[tuple[dict, Tags]], exclude: set[st
 # Peso de cada señal en la puntuación final (0-1).
 WEIGHTS = {"tags": 0.4, "songs": 0.25, "listeners": 0.2, "collab": 0.15}
 SIGNAL_LABELS = {"songs": "Canciones similares (Last.fm)", "versions": "Otra grabación de una canción similar (Last.fm)",
-                 "listeners": "Artistas similares (Last.fm)", "collab": "Colaboraciones"}
+                 "listeners": "Artistas similares (Last.fm)", "collab": "Colaboraciones",
+                 "graph": "Relaciones de MusicBrainz", "listens": "Sesiones de escucha de ListenBrainz"}
 
 # Señal de un artista candidato: (artista, puntuación 0-1, ids de las semillas que la originan).
 Signal = dict[str, tuple[dict, float, set[str]]]

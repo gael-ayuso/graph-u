@@ -1,0 +1,21 @@
+{
+  "cases": [
+    {
+      "id": "radiohead-15-step",
+      "seeds": ["faea2aa0-80a9-41be-9b1e-3b994f4f76ac"]
+    },
+    {
+      "id": "fred-again-romy",
+      "seeds": ["5ecbde75-acd3-4dba-ac7f-ca78cfafb5c6", "ca496c5d-05fd-4fce-9a77-a66d181b6fd8"]
+    },
+    {
+      "id": "radiohead-fred-again-romy",
+      "seeds": ["faea2aa0-80a9-41be-9b1e-3b994f4f76ac", "5ecbde75-acd3-4dba-ac7f-ca78cfafb5c6", "ca496c5d-05fd-4fce-9a77-a66d181b6fd8"]
+    }
+  ],
+  "searches": [
+    { "q": "15 Step", "artist": "Radiohead" },
+    { "q": "Time", "artist": "Pink Floyd" },
+    { "q": "Rekoner", "artist": "Radiohed" }
+  ]
+}

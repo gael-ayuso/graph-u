@@ -42,7 +42,13 @@ export default function HeadphonesVideo() {
   return (
     <div className={styles.heroStage}>
       <div className={styles.heroVisual} aria-hidden="true">
-        <div className={styles.headphonesCanvas} data-parallax="-0.3">
+        <div
+          className={styles.headphonesCanvas}
+          data-parallax="-0.16"
+          data-parallax-clamp="42"
+          data-parallax-anchor="top"
+          data-parallax-tablet="true"
+        >
           {failed ? (
             <Image src={poster} alt="" width={512} height={512} className={styles.headphonesImage} unoptimized />
           ) : (
@@ -64,7 +70,15 @@ export default function HeadphonesVideo() {
             />
           )}
         </div>
-        <p className={styles.visualCaption}>De lo que escuchas <br /><span>a lo que está por descubrir.</span></p>
+        <p
+          className={styles.visualCaption}
+          data-parallax="-0.07"
+          data-parallax-clamp="18"
+          data-parallax-anchor="top"
+          data-parallax-tablet="true"
+        >
+          De lo que escuchas <br /><span>a lo que está por descubrir.</span>
+        </p>
       </div>
       {!failed && (
         <button

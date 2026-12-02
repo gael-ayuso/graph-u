@@ -265,7 +265,6 @@
   0%, 100% { opacity: 1; }
   50% { opacity: 0.2; }
 }
-/* Giro del vinilo ASCII del fondo. `rotate` y no `transform`, que lo usa el parallax. */
 @keyframes vinyl-spin { to { rotate: 360deg; } }
 .exploration-status-pending { display: flex; align-items: center; gap: 10px; color: var(--clay); font-weight: 600; font-variant-numeric: tabular-nums; }
 .exploration-pending-indicator { display: inline-block; width: 8px; height: 14px; background: var(--clay); flex-shrink: 0; animation: graphu-blink 1s steps(2, start) infinite; }

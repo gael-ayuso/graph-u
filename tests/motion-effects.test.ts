@@ -1,18 +1,45 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { scrambleText } from "@/components/shared/text-scramble";
-import { asciiVinyl, asciiWave, parallaxOffset } from "@/components/shared/parallax";
+import {
+  asciiConstellation,
+  asciiVinyl,
+  asciiWave,
+  parallaxOffset,
+  wrapBackdropOffset,
+} from "@/components/shared/parallax";
 
 describe("parallaxOffset", () => {
-  it("is zero at the viewport center and grows with distance and speed", () => {
-    expect(parallaxOffset(400, 200, 1000, 0.5)).toBe(0);
-    expect(parallaxOffset(900, 200, 1000, 0.5)).toBe(250);
-    expect(parallaxOffset(-100, 200, 1000, -0.3, 600)).toBeCloseTo(150);
+  it("is zero at the viewport center and smoothly bounds displacement within ±maxShift", () => {
+    expect(parallaxOffset(400, 200, 1000, 0.5, 0)).toBe(0);
+    expect(parallaxOffset(900, 200, 1000, 0.5, 0)).toBe(250);
+    const positiveClamped = parallaxOffset(2400, 200, 1000, 0.5, 0, 28);
+    const negativeClamped = parallaxOffset(2400, 200, 1000, -0.5, 0, 28);
+    expect(positiveClamped).toBeGreaterThan(27.9);
+    expect(positiveClamped).toBeLessThanOrEqual(28);
+    expect(negativeClamped).toBeLessThan(-27.9);
+    expect(negativeClamped).toBeGreaterThanOrEqual(-28);
   });
 
-  it("keeps elements at the top of the page still until the user scrolls", () => {
-    expect(parallaxOffset(100, 200, 1000, 0.5, 0)).toBe(0);
-    expect(parallaxOffset(-200, 200, 1000, 0.5, 300)).toBe(-150);
+  it("starts top-anchored hero layers at exact 0px and reaches bottom-of-page elements cleanly", () => {
+    expect(parallaxOffset(340, 220, 640, -0.16, 0, 42, "top")).toBe(-0);
+    expect(parallaxOffset(340, 220, 640, -0.16, 150, 42, "top")).toBeLessThan(-20);
+    expect(parallaxOffset(340, 220, 640, -0.16, 2000, 42, "top")).toBeGreaterThanOrEqual(-42);
+    // Element near bottom of document crosses 0 and reverses before maxScrollY
+    const beforeBottom = parallaxOffset(3150, 180, 860, -0.36, 2100, 72, "center", 2680);
+    const atBottom = parallaxOffset(3150, 180, 860, -0.36, 2680, 72, "center", 2680);
+    expect(beforeBottom).toBeLessThan(0);
+    expect(atBottom).toBeGreaterThan(0);
+  });
+});
+
+describe("wrapBackdropOffset", () => {
+  it("wraps fixed ASCII backdrop layers seamlessly within [-margin, span - margin)", () => {
+    const first = wrapBackdropOffset(200, 0, -0.34, 1400, 280);
+    const wrapped = wrapBackdropOffset(200, 4800, -0.34, 1400, 280);
+    expect(first).toBe(200);
+    expect(wrapped).toBeGreaterThanOrEqual(-280);
+    expect(wrapped).toBeLessThan(1400 - 280);
   });
 });
 
@@ -80,5 +107,13 @@ describe("asciiWave", () => {
     expect(rows[7]).toMatch(/^[#-]+$/);
     expect(rows[0]).toBe(rows[14]);
     expect(asciiWave(0.5)).not.toBe(asciiWave(0));
+  });
+});
+
+describe("asciiConstellation", () => {
+  it("draws connected graph nodes and similarity edges", () => {
+    const art = asciiConstellation();
+    expect(art).toContain("SEED_01");
+    expect(art).toContain("BRIDGE");
   });
 });

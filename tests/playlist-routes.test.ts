@@ -8,7 +8,12 @@ const {
   tx,
 } = vi.hoisted(() => {
   const txMock = {
+    $queryRaw: vi.fn(),
+    $executeRaw: vi.fn(),
+    recommendationResult: { findMany: vi.fn(), findFirst: vi.fn() },
+    recommendationEvent: { create: vi.fn() },
     playlist: {
+      create: vi.fn(),
       findFirst: vi.fn(),
       updateMany: vi.fn(),
       deleteMany: vi.fn(),
@@ -259,6 +264,12 @@ describe("playlist API route handlers", () => {
     db.$transaction.mockReset();
     db.$transaction.mockImplementation(async (cb: (client: typeof tx) => Promise<unknown>) => cb(tx));
 
+    tx.$queryRaw.mockResolvedValue([{ id: USER_ID }]);
+    tx.$executeRaw.mockReset().mockResolvedValue(1);
+    tx.recommendationResult.findMany.mockReset();
+    tx.recommendationResult.findFirst.mockReset();
+    tx.recommendationEvent.create.mockReset();
+    tx.playlist.create.mockReset();
     tx.playlist.findFirst.mockReset();
     tx.playlist.updateMany.mockReset();
     tx.playlist.deleteMany.mockReset();
@@ -507,7 +518,7 @@ describe("playlist API route handlers", () => {
         version: 1,
         _count: { tracks: 0 },
       };
-      db.playlist.create.mockResolvedValueOnce(created);
+      tx.playlist.create.mockResolvedValueOnce(created);
 
       const res = await createPlaylist(
         jsonRequest("http://localhost/api/me/playlists", "POST", {
@@ -518,7 +529,7 @@ describe("playlist API route handlers", () => {
 
       expect(res.status).toBe(201);
       expect(res.headers.get("cache-control")).toBe("private, no-store");
-      expect(db.playlist.create).toHaveBeenCalledWith({
+      expect(tx.playlist.create).toHaveBeenCalledWith({
         data: { userId: USER_ID, name: "Indie nocturno", description: null },
         include: { _count: { select: { tracks: true } } },
       });
@@ -596,6 +607,78 @@ describe("playlist API route handlers", () => {
   });
 
   describe("POST /api/me/playlists/[playlistId]/tracks", () => {
+    const requestId = "12345678-1111-4111-8111-111111111111";
+    const resultId = "12345678-2222-4222-8222-222222222222";
+    const add = (body: Record<string, unknown>) => addPlaylistTrack(
+      jsonRequest(`http://localhost/api/me/playlists/${PLAYLIST_ID}/tracks`, "POST", { recordingId: RECORDING_MBID_1, ...body }),
+      playlistContext(),
+    );
+    const prepareAdd = () => {
+      db.playlist.findFirst.mockResolvedValue({ id: PLAYLIST_ID, version: 1 });
+      resolveRecordingByMbid.mockResolvedValue({ recordingMbid: CANONICAL_MBID_1, title: "Track", artistName: "Artist" });
+      tx.playlist.updateMany.mockResolvedValue({ count: 1 });
+      tx.playlist.findFirst.mockResolvedValue({ version: 2 });
+      tx.playlistTrack.findUnique.mockResolvedValue(null);
+      tx.playlistTrack.findFirst.mockResolvedValue(null);
+      tx.playlistTrack.create.mockResolvedValue({ id: TRACK_ID_1 });
+      tx.playlistTrack.count.mockResolvedValue(1);
+    };
+
+    it("rejects incomplete or invalid attribution before catalog lookup", async () => {
+      for (const body of [{ requestId }, { resultId }, { requestId, resultId: null }, { requestId: "bad", resultId }]) {
+        const response = await add(body);
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ code: "INVALID_INPUT" });
+      }
+      expect(resolveRecordingByMbid).not.toHaveBeenCalled();
+      expect(db.$transaction).not.toHaveBeenCalled();
+    });
+
+    it("requires the result, request, owner and submitted recording to match", async () => {
+      prepareAdd();
+      tx.recommendationResult.findFirst.mockResolvedValue(null);
+      const response = await add({ requestId, resultId });
+      expect(response.status).toBe(404);
+      expect(tx.recommendationResult.findFirst).toHaveBeenCalledWith({
+        where: { id: resultId, requestId, recordingId: RECORDING_MBID_1, request: { userId: USER_ID } },
+        select: { id: true },
+      });
+      expect(tx.playlist.updateMany).not.toHaveBeenCalled();
+      expect(tx.playlistTrack.create).not.toHaveBeenCalled();
+      expect(tx.recommendationEvent.create).not.toHaveBeenCalled();
+    });
+
+    it("records the attributed save with the canonical playlist track in the transaction", async () => {
+      prepareAdd();
+      tx.recommendationResult.findFirst.mockResolvedValue({ id: resultId });
+      const response = await add({ requestId: requestId.toUpperCase(), resultId });
+      expect(response.status).toBe(201);
+      expect(tx.playlistTrack.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ recordingId: CANONICAL_MBID_1 }) }));
+      expect(tx.recommendationEvent.create).toHaveBeenCalledWith({ data: {
+        userId: USER_ID, requestId, resultId, type: "SAVE", metadata: { source: "playlist", playlistId: PLAYLIST_ID },
+      } });
+      expect(tx.playlistTrack.create.mock.invocationCallOrder[0]).toBeLessThan(tx.recommendationEvent.create.mock.invocationCallOrder[0]);
+    });
+
+    it("does not create an event without attribution or after a duplicate", async () => {
+      prepareAdd();
+      expect((await add({})).status).toBe(201);
+      expect(tx.recommendationEvent.create).not.toHaveBeenCalled();
+      tx.recommendationResult.findFirst.mockResolvedValue({ id: resultId });
+      tx.playlistTrack.findUnique.mockResolvedValue({ id: TRACK_ID_1 });
+      expect((await add({ requestId, resultId })).status).toBe(409);
+      expect(tx.recommendationEvent.create).not.toHaveBeenCalled();
+    });
+
+    it("propagates an event failure out of the transaction", async () => {
+      prepareAdd();
+      tx.recommendationResult.findFirst.mockResolvedValue({ id: resultId });
+      tx.recommendationEvent.create.mockRejectedValue(new Error("event write failed"));
+      expect((await add({ requestId, resultId })).status).toBe(503);
+      expect(tx.playlistTrack.create).toHaveBeenCalled();
+      expect(tx.playlistTrack.count).not.toHaveBeenCalled();
+    });
+
     it("does not open a transaction or insert/bump version when resolveRecordingByMbid throws CatalogError 404 or 503", async () => {
       db.playlist.findFirst.mockResolvedValue({ id: PLAYLIST_ID, version: 1 });
 
@@ -792,8 +875,8 @@ describe("playlist API route handlers", () => {
 
   describe("GET /api/me/playlists/[playlistId]/tracks", () => {
     it("returns { items, pagination } and skips recommendationResult query when all tracks have cached metadata", async () => {
-      db.playlist.findFirst.mockResolvedValueOnce({ id: PLAYLIST_ID });
-      db.playlistTrack.findMany.mockResolvedValueOnce([
+      tx.playlist.findFirst.mockResolvedValueOnce({ id: PLAYLIST_ID, version: 5 });
+      tx.playlistTrack.findMany.mockResolvedValueOnce([
         {
           id: TRACK_ID_1,
           playlistId: PLAYLIST_ID,
@@ -819,7 +902,7 @@ describe("playlist API route handlers", () => {
 
       expect(res.status).toBe(200);
       expect(res.headers.get("cache-control")).toBe("private, no-store");
-      expect(db.recommendationResult.findMany).not.toHaveBeenCalled();
+      expect(tx.recommendationResult.findMany).not.toHaveBeenCalled();
       expect(await res.json()).toEqual({
         items: [
           {
@@ -834,12 +917,13 @@ describe("playlist API route handlers", () => {
           },
         ],
         pagination: { limit: 1, offset: 0, hasMore: true, nextOffset: 1 },
+        playlistVersion: 5,
       });
     });
 
     it("falls back to recommendationResult.explanation.song only for tracks missing title or artistName and leaves null when unavailable", async () => {
-      db.playlist.findFirst.mockResolvedValueOnce({ id: PLAYLIST_ID });
-      db.playlistTrack.findMany.mockResolvedValueOnce([
+      tx.playlist.findFirst.mockResolvedValueOnce({ id: PLAYLIST_ID, version: 5 });
+      tx.playlistTrack.findMany.mockResolvedValueOnce([
         {
           id: TRACK_ID_1,
           playlistId: PLAYLIST_ID,
@@ -866,7 +950,7 @@ describe("playlist API route handlers", () => {
         },
       ]);
 
-      db.recommendationResult.findMany.mockResolvedValueOnce([
+      tx.recommendationResult.findMany.mockResolvedValueOnce([
         {
           recordingId: RECORDING_MBID_1,
           explanation: { song: { title: "Bizarre Love Triangle", artist: "New Order" } },
@@ -887,7 +971,7 @@ describe("playlist API route handlers", () => {
       );
 
       expect(res.status).toBe(200);
-      expect(db.recommendationResult.findMany).toHaveBeenCalledWith({
+      expect(tx.recommendationResult.findMany).toHaveBeenCalledWith({
         where: {
           recordingId: {
             in: [
@@ -964,14 +1048,7 @@ describe("playlist API route handlers", () => {
       const incrementArg = tx.playlistTrack.updateMany.mock.calls[0][0].data.position.increment;
       expect(incrementArg).toBeGreaterThan(0);
 
-      expect(tx.playlistTrack.update).toHaveBeenNthCalledWith(1, {
-        where: { id: TRACK_ID_1 },
-        data: { position: 0 },
-      });
-      expect(tx.playlistTrack.update).toHaveBeenNthCalledWith(2, {
-        where: { id: TRACK_ID_3 },
-        data: { position: 1 },
-      });
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
       expect(await res.json()).toEqual({
         deleted: true,
         trackId: TRACK_ID_2,
@@ -1022,18 +1099,7 @@ describe("playlist API route handlers", () => {
       const incrementArg = tx.playlistTrack.updateMany.mock.calls[0][0].data.position.increment;
       expect(incrementArg).toBeGreaterThan(0);
 
-      expect(tx.playlistTrack.update).toHaveBeenNthCalledWith(1, {
-        where: { id: TRACK_ID_3 },
-        data: { position: 0 },
-      });
-      expect(tx.playlistTrack.update).toHaveBeenNthCalledWith(2, {
-        where: { id: TRACK_ID_1 },
-        data: { position: 1 },
-      });
-      expect(tx.playlistTrack.update).toHaveBeenNthCalledWith(3, {
-        where: { id: TRACK_ID_2 },
-        data: { position: 2 },
-      });
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
       expect(await res.json()).toEqual({
         ok: true,
         version: 6,
@@ -1059,7 +1125,7 @@ describe("playlist API route handlers", () => {
       expect(mismatchRes.status).toBe(409);
       expect(await mismatchRes.json()).toMatchObject({ code: "TRACK_SET_MISMATCH" });
       expect(tx.playlistTrack.updateMany).not.toHaveBeenCalled();
-      expect(tx.playlistTrack.update).not.toHaveBeenCalled();
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
 
       tx.playlist.updateMany.mockResolvedValueOnce({ count: 0 });
       tx.playlist.findFirst.mockResolvedValueOnce({ id: PLAYLIST_ID, version: 4 });
@@ -1078,7 +1144,7 @@ describe("playlist API route handlers", () => {
 
   describe("503 sanitization and unstable_rethrow", () => {
     it("returns 503 without leaking database connection secrets on unexpected errors", async () => {
-      db.playlist.create.mockRejectedValueOnce(
+      tx.playlist.create.mockRejectedValueOnce(
         new Error("postgres://super:secret_pw@db.internal:5432/graphu"),
       );
       const mutationRes = await createPlaylist(
@@ -1088,7 +1154,7 @@ describe("playlist API route handlers", () => {
       expect(mutationRes.headers.get("cache-control")).toBe("private, no-store");
       expect(await mutationRes.text()).not.toContain("secret_pw");
 
-      db.playlist.findFirst.mockRejectedValueOnce(
+      tx.playlist.findFirst.mockRejectedValueOnce(
         new Error("password=ultra_secret_db_cred"),
       );
       const queryRes = await getPlaylistTracks(

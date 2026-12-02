@@ -6,7 +6,7 @@ import type { Song } from "@/lib/musicbrainz-types";
 import { resolveSongCoverUrl } from "@/lib/music-library/cover-url";
 import { CoverArt } from "@/components/shared/cover-art";
 import { LoadingSkeleton } from "@/components/shared/loading-skeleton";
-import { EXPLORATION_CAP, SELECTION_CAP, remainingCapacity } from "@/lib/recommendation-exploration";
+import { EXPLORATION_CAP, SELECTION_CAP, remainingCapacity, type RecommendationStrategy } from "@/lib/recommendation-exploration";
 import { useRecommendationExploration } from "@/components/recommendation-exploration-provider";
 import { useRecommendationLibrary, RecommendationActions } from "@/components/recommendation-library";
 import { RecommendationCoverage } from "@/components/recommendation-coverage";
@@ -16,6 +16,8 @@ const SIGNAL_LABELS = {
   versions: "otra grabación similar en Last.fm",
   listeners: "artista similar en Last.fm",
   collab: "colaboraciones",
+  graph: "Relaciones de MusicBrainz",
+  listens: "Sesiones de escucha de ListenBrainz",
 } as const;
 
 function GraphIcon() {
@@ -76,8 +78,12 @@ export function ExplorationControls({
   onStartSuccess?: () => void;
   showGraphLink?: boolean;
 }) {
-  const { state, start, expand, alternatives, cancel, reset } = useRecommendationExploration();
+  const { state, start, startFavorites, retry: retryAttempt, expand, alternatives, cancel, reset } = useRecommendationExploration();
   const { accountScope } = useRecommendationLibrary();
+  const [strategy, setStrategy] = useState<RecommendationStrategy>("hybrid");
+  const [checkingPreferences, setCheckingPreferences] = useState(false);
+  const [preferenceWarning, setPreferenceWarning] = useState("");
+  const preferenceRequest = useRef<AbortController | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [elapsed, setElapsed] = useState<{ request: unknown; seconds: number }>({
     request: null,
@@ -87,11 +93,43 @@ export function ExplorationControls({
   const pending = !!state.pending;
   const elapsedSeconds = pending && elapsed.request === state.pending ? elapsed.seconds : 0;
   const capacity = remainingCapacity(state);
-  const blocked = pending || accountScope === "loading";
+  const blocked = pending || checkingPreferences || accountScope === "loading";
   const attempt = state.lastAttempt;
   const response = attempt?.response;
+  const lacksRecordingTags = attempt?.request.strategy === "tfidf_cosine"
+    && response?.recommendations.length === 0
+    && response.seedResults.some((result) => result.status === "no_vector")
+    && response.seedResults.every((result) => result.status === "no_vector" || result.status === "not_found");
   const retryDisabled = blocked || (!capacity && attempt?.request.kind !== "start")
     || (attempt?.request.kind === "expand" && !state.selectedIds.length);
+
+  useEffect(() => {
+    return () => { preferenceRequest.current?.abort(); preferenceRequest.current = null; };
+  }, [accountScope]);
+
+  const runWithPreferences = async (requestedStrategy: RecommendationStrategy, action: () => void) => {
+    if (preferenceRequest.current) return;
+    setPreferenceWarning("");
+    if (requestedStrategy === "hybrid" || !accountScope.startsWith("user:")) { action(); return; }
+    const controller = new AbortController(); preferenceRequest.current = controller; setCheckingPreferences(true);
+    try {
+      const result = await fetch("/api/preferences", { cache: "no-store", signal: controller.signal });
+      if (!result.ok) throw new Error();
+      const data = await result.json();
+      const prefs = data?.preferences;
+      if (!prefs || !["balanced", "conservative", "adventurous"].includes(prefs.discoveryMode) || !Array.isArray(prefs.preferredTags)) throw new Error();
+      if (controller.signal.aborted) return;
+      if (prefs.discoveryMode !== "balanced" || prefs.preferredTags.length > 0) {
+        setPreferenceWarning("Esta estrategia requiere el modo equilibrado y ninguna etiqueta preferida. Cambia esas preferencias o elige la estrategia híbrida para iniciar otra exploración.");
+        return;
+      }
+      action();
+    } catch {
+      if (!controller.signal.aborted) setPreferenceWarning("No se pudieron comprobar tus preferencias. Reintenta la consulta.");
+    } finally {
+      if (!controller.signal.aborted) { preferenceRequest.current = null; setCheckingPreferences(false); }
+    }
+  };
 
   useEffect(() => {
     if (!state.pending) return;
@@ -106,9 +144,9 @@ export function ExplorationControls({
     return () => clearInterval(timer);
   }, [state.pending]);
 
-  const handleStart = async (seeds: Song[]) => {
+  const handleStart = async (seeds: Song[], requestedStrategy = strategy) => {
     startRequestedRef.current = !!onStartSuccess;
-    const ok = await start(seeds);
+    const ok = await start(seeds, requestedStrategy);
     if (!ok) {
       startRequestedRef.current = false;
     }
@@ -128,9 +166,7 @@ export function ExplorationControls({
 
   const retry = () => {
     if (!attempt) return;
-    if (attempt.request.kind === "start") void handleStart(attempt.request.seeds);
-    else if (attempt.request.kind === "expand") void expand();
-    else void alternatives();
+    void runWithPreferences(attempt.request.strategy ?? "hybrid", () => { startRequestedRef.current = attempt.request.kind === "start" && !!onStartSuccess; void retryAttempt(); });
   };
 
   const pendingStatusText = elapsedSeconds > 0
@@ -140,21 +176,26 @@ export function ExplorationControls({
   return <section className="song-panel recommendations-panel exploration-controls" aria-labelledby="exploration-title" aria-busy={pending}>
     <div className="song-panel-header"><h2 id="exploration-title">Exploración</h2><span>{Object.keys(state.songsById).length} / {EXPLORATION_CAP} canciones</span></div>
     <p className="list-note">{state.id ? `Canciones iniciales: ${state.originals.map((song) => `${song.title} · ${song.artist}`).join(", ")}.` : "Inicia con las primeras 10 canciones de Mi lista."} La exploración se conserva en esta pestaña hasta que la reinicies.</p>
+    {state.batches.length > 0 && <p className="list-note">Estrategia actual: {state.strategy === "tfidf_cosine" ? "Similitud por etiquetas" : state.strategy === "graph_pagerank" ? "Relaciones de MusicBrainz" : state.strategy === "weighted_hybrid" ? "Combinación ponderada de señales" : "Híbrida"}. La elección siguiente se aplica al iniciar una exploración nueva.</p>}
     {state.batches.length > 0 && <p className="list-note">Reemplazar desde Mi lista descarta las tandas temporales solo si encuentra nuevos resultados. Guardar o cambiar Mi lista no modifica esta exploración.</p>}
     <div className="exploration-actions">
+      <label>Estrategia para iniciar <select value={strategy} disabled={blocked} onChange={(event) => setStrategy(event.target.value as RecommendationStrategy)}><option value="hybrid">Híbrida</option><option value="tfidf_cosine">Similitud por etiquetas (TF-IDF)</option><option value="graph_pagerank">Relaciones de MusicBrainz</option><option value="weighted_hybrid">Combinación ponderada de etiquetas, relaciones y escuchas</option></select></label>
       {showGraphLink && state.batches.length > 0 && (
         <Link href="/explorar/grafo" className="batch-graph-cta">
           <GraphIcon />
           <span>Ver grafo</span>
         </Link>
       )}
-      <button className="demo-button demo-button-small" type="button" disabled={blocked || !saved.length} onClick={() => void handleStart(saved)}>{state.batches.length ? "Reemplazar desde Mi lista" : "Iniciar desde Mi lista"}</button>
-      {!showGraphLink && state.id && <button className="demo-button demo-button-small" type="button" disabled={blocked || !capacity} onClick={() => void alternatives()}>Otras desde las canciones iniciales</button>}
-      {!showGraphLink && state.batches.length > 0 && <button className="demo-button demo-button-small" type="button" disabled={blocked || !capacity || !state.selectedIds.length} onClick={() => void expand()}>Ampliar con {state.selectedIds.length} {state.selectedIds.length === 1 ? "canción" : "canciones"}</button>}
+      <button className="demo-button demo-button-small" type="button" disabled={blocked || !saved.length} onClick={() => void runWithPreferences(strategy, () => void handleStart(saved))}>{state.batches.length ? "Reemplazar desde Mi lista" : "Iniciar desde Mi lista"}</button>
+      {accountScope.startsWith("user:") && <button className="demo-button demo-button-small" type="button" disabled={blocked} onClick={() => void runWithPreferences(strategy, () => { startRequestedRef.current = !!onStartSuccess; void startFavorites(strategy); })}>{state.batches.length ? "Reemplazar desde mis favoritos" : "Desde mis favoritos"}</button>}
+      {!showGraphLink && state.id && <button className="demo-button demo-button-small" type="button" disabled={blocked || !capacity} onClick={() => void runWithPreferences(state.strategy, () => void alternatives())}>Otras desde las canciones iniciales</button>}
+      {!showGraphLink && state.batches.length > 0 && <button className="demo-button demo-button-small" type="button" disabled={blocked || !capacity || !state.selectedIds.length} onClick={() => void runWithPreferences(state.strategy, () => void expand())}>Ampliar con {state.selectedIds.length} {state.selectedIds.length === 1 ? "canción" : "canciones"}</button>}
       {pending && <button className="demo-button demo-button-small" type="button" onClick={cancel}>Cancelar consulta</button>}
       {state.id && !confirmReset && <button className="demo-button demo-button-small" type="button" disabled={pending} onClick={() => setConfirmReset(true)}>Reiniciar exploración</button>}
       {confirmReset && <><span>¿Descartar las tandas temporales?</span><button className="demo-button demo-button-small" type="button" onClick={() => { reset(); setConfirmReset(false); }}>Sí, reiniciar</button><button className="demo-button demo-button-small" type="button" onClick={() => setConfirmReset(false)}>Conservar</button></>}
     </div>
+    {checkingPreferences && <p className="list-note" role="status">Comprobando tus preferencias…</p>}
+    {preferenceWarning && <p className="list-note" role="alert">{preferenceWarning} <Link href="/perfil">Editar preferencias</Link> <button type="button" className="demo-button demo-button-small" onClick={() => { setStrategy("hybrid"); setPreferenceWarning(""); }}>Elegir híbrida</button></p>}
     {!saved.length && (
       showGraphLink
         ? <p className="list-note">Mi lista está vacía. Busca y añade canciones arriba para iniciar.</p>
@@ -163,11 +204,30 @@ export function ExplorationControls({
     {state.batches.length > 0 && <p className="list-note">Seleccionadas: {state.selectedIds.length} / {SELECTION_CAP}. {capacity ? `Quedan ${capacity} espacios en la exploración.` : "Límite alcanzado. Reinicia o reemplaza para explorar de nuevo."}</p>}
     <p className={`list-note${pending ? " exploration-status-pending" : ""}`} role="status" aria-live="polite">
       {pending && <span className="exploration-pending-indicator" aria-hidden="true" />}
-      {pending ? pendingStatusText : attempt?.error ? "La consulta no se completó. Puedes reintentar." : response ? response.recommendations.length ? `Se añadieron ${response.recommendations.length} canciones nuevas.` : "No encontramos canciones nuevas en esta consulta." : ""}
+      {pending ? pendingStatusText : attempt?.error ? "La consulta no se completó. Puedes reintentar." : response ? response.recommendations.length ? `Se añadieron ${response.recommendations.length} canciones nuevas.` : lacksRecordingTags ? "MusicBrainz no tiene etiquetas aprovechables para estas canciones, sus álbumes o sus artistas." : "No encontramos canciones nuevas en esta consulta." : ""}
     </p>
     {pending && state.batches.length === 0 && <LoadingSkeleton rows={3} />}
     {!pending && attempt?.error && <div className="exploration-attempt" role="alert"><p>{attempt.error}</p><button className="demo-button demo-button-small" type="button" disabled={retryDisabled} onClick={retry}>Volver a intentar</button></div>}
-    {!pending && response && !response.recommendations.length && <><div className="exploration-attempt"><p>La consulta no añadió una tanda; revisa los motivos por canción.</p><button className="demo-button demo-button-small" type="button" disabled={retryDisabled} onClick={retry}>Volver a intentar</button></div><RecommendationCoverage results={response.seedResults} seeds={attempt!.request.seeds} /></>}
+    {!pending && response?.diagnostics && (response.diagnostics.catalogFailures.length > 0 || response.diagnostics.artistsWithoutEligibleRecording.length > 0 || (response.diagnostics.artistsSearchLimited?.length ?? 0) > 0) && <p className="list-note" role="status">{response.diagnostics.catalogFailures.length > 0 && "Algunas señales no pudieron consultarse en el catálogo. "}{response.diagnostics.artistsWithoutEligibleRecording.length > 0 && "Algunos artistas favoritos no tienen una canción elegible. "}{(response.diagnostics.artistsSearchLimited?.length ?? 0) > 0 && "La búsqueda de canciones para algunos artistas fue limitada."}</p>}
+    {!pending && response?.resolvedSeeds?.length === 0 && <p className="list-note">No encontramos señales útiles en tus favoritos. Puedes iniciar desde Mi lista.</p>}
+    {!pending && attempt && response && !response.recommendations.length && <>
+      {lacksRecordingTags ? (
+        attempt.request.kind === "start" && attempt.request.seeds.length > 0 && (
+          <div className="exploration-attempt">
+            <button className="demo-button demo-button-small" type="button" disabled={blocked} onClick={() => {
+              setStrategy("hybrid");
+              void runWithPreferences("hybrid", () => void handleStart(attempt.request.seeds, "hybrid"));
+            }}>Iniciar exploración híbrida con estas canciones</button>
+          </div>
+        )
+      ) : (
+        <div className="exploration-attempt">
+          <p>La consulta no añadió una tanda. Revisa los motivos por canción.</p>
+          <button className="demo-button demo-button-small" type="button" disabled={retryDisabled} onClick={retry}>Volver a intentar</button>
+        </div>
+      )}
+      <RecommendationCoverage results={response.seedResults} seeds={attempt.request.seeds} />
+    </>}
   </section>;
 }
 
@@ -301,11 +361,13 @@ export function ExplorationBatches() {
 
             {!isCollapsed && (
               <div id={`batch-body-${batch.id}`} className="exploration-batch-body">
+                {batch.response.relationGraph?.truncated && <p className="list-note">La búsqueda de relaciones alcanzó sus límites; pueden existir otras conexiones.</p>}
+                {batch.response.blend && <p className="list-note">Fuentes de esta tanda: {([ ["tags", "Etiquetas"], ["graph", "Relaciones de MusicBrainz"], ["listens", "Sesiones de escucha de ListenBrainz"] ] as const).map(([key, label]) => { const blend = batch.response.blend!; const status = { available: "disponible", empty: "sin datos", unavailable: "no disponible", disabled: "desactivada" }[blend.signals[key].status]; return `${label}: ${status} (peso efectivo ${Math.round(blend.effectiveWeights[key] * 100)}%)`; }).join(" · ")}</p>}
                 <ul className="song-results batch-song-list">
                   {recs.map((rec) => {
                     const checked = state.selectedIds.includes(rec.song.id);
                     const topScore = rec.reasons.reduce(
-                      (best, reason) => Math.max(best, reason.score),
+                      (best, reason) => Math.max(best, reason.score ?? 0),
                       0,
                     );
                     return (
@@ -334,14 +396,16 @@ export function ExplorationBatches() {
                               <p className="batch-rec-artist">{rec.song.artist}</p>
                             </div>
                             <span className="batch-rec-score">
-                              {Math.round(topScore * 100)}% parecido
+                              {batch.response.strategy === "graph_pagerank" ? `PageRank ${rec.score.toPrecision(3)}` : batch.response.strategy === "weighted_hybrid" ? `Puntuación combinada ${Math.round(rec.score * 100)}%` : `${Math.round(topScore * 100)}% parecido`}
                             </span>
                           </div>
 
+                          {rec.signalScores && batch.response.blend && <p className="list-note">{([ ["tags", "Etiquetas"], ["graph", "Relaciones de MusicBrainz"], ["listens", "Sesiones de escucha de ListenBrainz"] ] as const).map(([key, label]) => `${label}: ${rec.signalScores![key].normalizedScore === null ? "sin datos para esta canción" : `aporte ${Math.round(rec.signalScores![key].contribution * 100)}%`}`).join(" · ")}</p>}
                           {rec.reasons.length > 0 && (
                             <div className="recommendation-reasons">
                               {rec.reasons.map((reason) => {
                                 const source = state.songsById[reason.seedId]?.song;
+                                const artistSource = state.batches[0]?.response.resolvedSeeds?.find((seed) => seed.recordingId === reason.seedId)?.sources.some((item) => item.type === "favoriteArtist");
                                 const sourceLabel = source
                                   ? `${source.title} · ${source.artist}`
                                   : reason.seedId;
@@ -351,11 +415,24 @@ export function ExplorationBatches() {
                                 return (
                                   <div className="recommendation-reason" key={reason.seedId}>
                                     <p className="reason-origin">
-                                      A partir de <strong>{sourceLabel}</strong>:{" "}
+                                      A partir de <strong>{sourceLabel}</strong>{artistSource && " (artista favorito)"}:{" "}
                                       <span className="reason-score">
-                                        {Math.round(reason.score * 100)}% parecido
+                                        {batch.response.strategy === "graph_pagerank" ? "Conexión observada" : batch.response.strategy === "weighted_hybrid" ? `Aporte asociado ${Math.round((reason.score ?? 0) * 100)}%` : `${Math.round((reason.score ?? 0) * 100)}% parecido`}
                                       </span>
                                     </p>
+                                    {reason.tagSource && <p className="list-note">
+                                      {reason.tagSource.type === "recording" ? "Etiquetas de la grabación."
+                                        : reason.tagSource.type === "album" ? `Etiquetas del álbum «${reason.tagSource.name}».`
+                                          : `Etiquetas del artista «${reason.tagSource.name}».`}
+                                    </p>}
+                                    {reason.connectionIds && batch.response.relationGraph && <p className="list-note">
+                                      {reason.connectionIds.map((id) => {
+                                        const graph = batch.response.relationGraph!;
+                                        const edge = graph.edges.find((entry) => entry.id === id)!;
+                                        const relationLabels: Record<string, string> = { credited_artist: "crédito de artista", artist_recording: "grabación acreditada", collaboration: "colaboración", collaboration_reverse: "colaboración inversa", member_of_band: "miembro de grupo", member_of_band_reverse: "grupo de un miembro" };
+                                        return `${graph.nodes.find((node) => node.id === edge.source)?.label} → ${graph.nodes.find((node) => node.id === edge.target)?.label} (${relationLabels[edge.type] ?? edge.type})`;
+                                      }).join("; ")}. Esta conexión ilustra una relación; no descompone la puntuación de PageRank.
+                                    </p>}
                                     {(reason.sharedTags.length > 0 || signalTexts.length > 0) && (
                                       <div className="reason-chips">
                                         {reason.sharedTags.map((tag) => (

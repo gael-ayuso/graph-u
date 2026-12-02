@@ -1,11 +1,24 @@
 import "server-only";
 
-import { notFound, pageResult, pagination, readApp, resourceId, type AppQuery } from "@/lib/app-api";
+import { AppQueryError, notFound, pageResult, pagination, playlistPageResult, playlistPagination, readApp, resourceId, type AppQuery } from "@/lib/app-api";
 import { buildCoverProxyUrl } from "@/lib/music-library/cover-url";
 
 type PlaylistContext = { params: Promise<{ playlistId: string }> };
 type RecommendationContext = { params: Promise<{ requestId: string }> };
 const modelSummary = { id: true, name: true, version: true } as const;
+
+function parsePlaylistCursor(value: string): { createdAt: Date; id: string } {
+  try {
+    if (value.length > 512 || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error();
+    const parsed: unknown = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+    if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string") throw new Error();
+    const createdAt = new Date(parsed[0]);
+    if (!Number.isFinite(createdAt.getTime()) || createdAt.toISOString() !== parsed[0]) throw new Error();
+    return { createdAt, id: resourceId(parsed[1]) };
+  } catch {
+    throw new AppQueryError("El cursor de playlists no es válido.", 400);
+  }
+}
 
 export function preferences(request: Request) {
   return readApp(request, async ({ db, userId }) => ({
@@ -37,9 +50,23 @@ export function favoriteArtists(request: Request) {
 
 export function playlists(request: Request) {
   return readApp(request, async ({ db, userId, searchParams }) => {
-    const page = pagination(searchParams);
+    const cursorModes = searchParams.getAll("cursorMode");
+    const cursors = searchParams.getAll("cursor");
+    const cursorMode = cursorModes.length === 1 && cursorModes[0] === "1";
+    if (cursorModes.length > 1 || (cursorModes.length && !cursorMode) || cursors.length > 1 ||
+        (cursors.length > 0 && !cursorMode) || (cursorMode && searchParams.has("offset"))) {
+      throw new AppQueryError("La paginación de playlists no es válida.", 400);
+    }
+    const page = playlistPagination(searchParams);
+    const cursor = cursors.length ? parsePlaylistCursor(cursors[0]) : null;
     const rows = await db.playlist.findMany({
-      where: { userId }, orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+      where: {
+        userId,
+        ...(cursor ? { OR: [
+          { createdAt: { lt: cursor.createdAt } },
+          { createdAt: cursor.createdAt, id: { gt: cursor.id } },
+        ] } : {}),
+      }, orderBy: [{ createdAt: "desc" }, { id: "asc" }],
       include: {
         _count: { select: { tracks: true } },
         tracks: {
@@ -48,11 +75,18 @@ export function playlists(request: Request) {
           select: { recordingId: true, coverReleaseMbid: true, coverUrl: true },
         },
       },
-      take: page.take, skip: page.skip,
+      take: page.take, skip: cursorMode ? 0 : page.skip,
     });
-    const paged = pageResult(rows, page);
+    const paged = playlistPageResult(rows, page);
     return {
       ...paged,
+      ...(cursorMode ? { pagination: {
+        ...paged.pagination,
+        nextOffset: null,
+        nextCursor: paged.pagination.hasMore && paged.items.length
+          ? Buffer.from(JSON.stringify([paged.items[paged.items.length - 1].createdAt.toISOString(), paged.items[paged.items.length - 1].id])).toString("base64url")
+          : null,
+      } } : {}),
       items: paged.items.map((row) => {
         const previewTracks = Array.isArray((row as { tracks?: unknown }).tracks)
           ? (row as { tracks: Array<{ recordingId: string; coverReleaseMbid?: string | null; coverUrl?: string | null }> }).tracks

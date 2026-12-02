@@ -18,9 +18,10 @@ export function RecommendationCoverage({ results, seeds }: { results: SeedResult
               </div>
               <span className="seed-result-status">{result.status === "recommended"
                 ? `${result.recommendationIds.length} ${result.recommendationIds.length === 1 ? "resultado" : "resultados"}`
-                : result.status === "unavailable" ? "Datos no disponibles"
+                : result.status === "not_found" ? "Canción no encontrada"
+                  : result.status === "unavailable" ? "Datos temporalmente no disponibles"
                   : result.status === "limit" ? "Sin espacio en esta tanda"
-                    : result.status === "search_limit" ? "Búsqueda limitada" : "Sin resultados"}</span>
+                    : result.status === "search_limit" ? "Búsqueda limitada" : result.status === "no_vector" ? "Sin etiquetas suficientes" : "Sin resultados"}</span>
             </li>
           );
         })}

@@ -14,6 +14,8 @@ export const SIGNAL_LABELS: Record<Recommendation["signals"][number], string> = 
   versions: "Otra grabación de una canción similar (Last.fm)",
   listeners: "Artistas similares (Last.fm)",
   collab: "Colaboraciones",
+  graph: "Relaciones de MusicBrainz",
+  listens: "Sesiones de escucha de ListenBrainz",
 };
 
 /** Deterministic UUID v4-shaped identifier for fixtures (1-indexed friendly). */
@@ -161,7 +163,10 @@ export function buildExplorationResponse(
     const seedIds = spec.reasons.map((r) => r.seedId);
     const sharedTags = [...new Set(spec.reasons.flatMap((r) => r.sharedTags))];
     const signals = [...new Set(spec.reasons.flatMap((r) => r.signals))];
-    const score = Math.max(...spec.reasons.map((r) => r.score));
+    const score = Math.max(...spec.reasons.map((reason) => {
+      if (reason.score === undefined) throw new Error("Legacy recommendation fixtures require a score on each reason.");
+      return reason.score;
+    }));
     return {
       ...(spec.resultId !== undefined ? { resultId: spec.resultId } : {}),
       song: spec.song,

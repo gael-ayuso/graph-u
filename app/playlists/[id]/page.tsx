@@ -33,12 +33,23 @@ interface PlaylistDetail {
 
 interface TracksPageResponse {
   items: PlaylistTrackItem[];
+  playlistVersion: number;
   pagination: {
     limit: number;
     offset: number;
     hasMore: boolean;
     nextOffset: number | null;
   };
+}
+
+interface PlaylistTracksSnapshot {
+  items: PlaylistTrackItem[];
+  version: number;
+}
+
+interface PlaylistAccessState {
+  error: PlaylistRequestError | null;
+  generation: number;
 }
 
 interface CatalogSearchSong {
@@ -63,15 +74,21 @@ class PlaylistRequestError extends Error {
   }
 }
 
-async function fetchPlaylistDetail(playlistId: string): Promise<PlaylistDetail> {
+async function fetchPlaylistDetail(playlistId: string, onAccessError: (error: PlaylistRequestError) => void, signal: AbortSignal): Promise<PlaylistDetail> {
   const res = await fetch(`/api/me/playlists/${encodeURIComponent(playlistId)}`, {
     cache: "no-store",
+    signal,
   });
+  signal.throwIfAborted();
   if (res.status === 401) {
-    throw new PlaylistRequestError("Tu sesión expiró. Inicia sesión nuevamente.", 401);
+    const error = new PlaylistRequestError("Tu sesión expiró. Inicia sesión nuevamente.", 401);
+    onAccessError(error);
+    throw error;
   }
   if (res.status === 404) {
-    throw new PlaylistRequestError("No encontramos esta playlist.", 404, "NOT_FOUND");
+    const error = new PlaylistRequestError("No encontramos esta playlist.", 404, "NOT_FOUND");
+    onAccessError(error);
+    throw error;
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -85,20 +102,26 @@ async function fetchPlaylistDetail(playlistId: string): Promise<PlaylistDetail> 
   return data.playlist;
 }
 
-async function fetchAllPlaylistTracks(playlistId: string): Promise<PlaylistTrackItem[]> {
+async function fetchAllPlaylistTracks(playlistId: string, onAccessError: (error: PlaylistRequestError) => void, signal: AbortSignal): Promise<PlaylistTracksSnapshot> {
   const allTracks: PlaylistTrackItem[] = [];
   let offset = 0;
+  let version: number | undefined;
 
-  while (allTracks.length < 500) {
+  while (true) {
     const res = await fetch(
       `/api/me/playlists/${encodeURIComponent(playlistId)}/tracks?limit=100&offset=${offset}`,
-      { cache: "no-store" }
+      { cache: "no-store", signal }
     );
+    signal.throwIfAborted();
     if (res.status === 401) {
-      throw new PlaylistRequestError("Tu sesión expiró. Inicia sesión nuevamente.", 401);
+      const error = new PlaylistRequestError("Tu sesión expiró. Inicia sesión nuevamente.", 401);
+      onAccessError(error);
+      throw error;
     }
     if (res.status === 404) {
-      throw new PlaylistRequestError("No encontramos esta playlist.", 404, "NOT_FOUND");
+      const error = new PlaylistRequestError("No encontramos esta playlist.", 404, "NOT_FOUND");
+      onAccessError(error);
+      throw error;
     }
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -110,15 +133,28 @@ async function fetchAllPlaylistTracks(playlistId: string): Promise<PlaylistTrack
     }
 
     const page = (await res.json()) as TracksPageResponse;
+    if (!Number.isSafeInteger(page.playlistVersion) || page.playlistVersion < 1 ||
+        (version !== undefined && version !== page.playlistVersion)) {
+      throw new PlaylistRequestError(
+        "La playlist cambió mientras se cargaban las canciones. Recarga la lista.", 409, "VERSION_CONFLICT"
+      );
+    }
+    version = page.playlistVersion;
     allTracks.push(...(page.items ?? []));
 
-    if (!page.pagination?.hasMore || page.pagination.nextOffset === null) {
+    if (!page.pagination.hasMore) {
       break;
+    }
+    if (page.pagination.nextOffset === null || page.pagination.nextOffset <= offset) {
+      throw new PlaylistRequestError(
+        "No se pueden cargar todas las canciones de esta playlist.",
+        503
+      );
     }
     offset = page.pagination.nextOffset;
   }
 
-  return allTracks;
+  return { items: allTracks, version: version! };
 }
 
 export default function PlaylistDetailPage() {
@@ -128,6 +164,7 @@ export default function PlaylistDetailPage() {
   const queryClient = useQueryClient();
 
   const [isEditing, setIsEditing] = useState(false);
+  const [draftBaseVersion, setDraftBaseVersion] = useState<number | null>(null);
   const [nameDraft, setNameDraft] = useState<string | null>(null);
   const [descriptionDraft, setDescriptionDraft] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -143,9 +180,11 @@ export default function PlaylistDetailPage() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [addingRecordingId, setAddingRecordingId] = useState<string | null>(null);
   const [removingTrackId, setRemovingTrackId] = useState<string | null>(null);
+  const [optimisticTracks, setOptimisticTracks] = useState<PlaylistTrackItem[] | null>(null);
 
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const mutationLockRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -163,6 +202,22 @@ export default function PlaylistDetailPage() {
   const detailQueryKey = ["playlist-detail", user?.id ?? null, playlistId] as const;
   const tracksQueryKey = ["playlist-tracks", user?.id ?? null, playlistId] as const;
   const listQueryKey = ["user-playlists", user?.id ?? null] as const;
+  const accessQueryKey = ["playlist-access", user?.id ?? null, playlistId] as const;
+  const { data: accessState } = useQuery<PlaylistAccessState>({
+    queryKey: accessQueryKey,
+    queryFn: async () => ({ error: null, generation: 0 }),
+    enabled: false,
+    initialData: { error: null, generation: 0 },
+    staleTime: Infinity,
+  });
+  const accessFailure = accessState?.error ?? null;
+
+  const recordAccessFailure = (error: PlaylistRequestError) => {
+    queryClient.setQueryData<PlaylistAccessState>(accessQueryKey, (previous) => ({
+      error,
+      generation: (previous?.generation ?? 0) + 1,
+    }));
+  };
 
   const {
     data: playlist,
@@ -172,7 +227,7 @@ export default function PlaylistDetailPage() {
     refetch: refetchDetail,
   } = useQuery<PlaylistDetail>({
     queryKey: detailQueryKey,
-    queryFn: () => fetchPlaylistDetail(playlistId),
+    queryFn: ({ signal }) => fetchPlaylistDetail(playlistId, recordAccessFailure, signal),
     enabled: isLoaded && !!user && !!playlistId,
     retry: (failureCount, err) => {
       if (err instanceof PlaylistRequestError && (err.status === 401 || err.status === 404)) {
@@ -183,14 +238,14 @@ export default function PlaylistDetailPage() {
   });
 
   const {
-    data: tracks = [],
+    data: tracksSnapshot,
     isLoading: isTracksLoading,
     isError: isTracksError,
     error: tracksError,
     refetch: refetchTracks,
-  } = useQuery<PlaylistTrackItem[]>({
+  } = useQuery<PlaylistTracksSnapshot>({
     queryKey: tracksQueryKey,
-    queryFn: () => fetchAllPlaylistTracks(playlistId),
+    queryFn: ({ signal }) => fetchAllPlaylistTracks(playlistId, recordAccessFailure, signal),
     enabled: isLoaded && !!user && !!playlistId,
     retry: (failureCount, err) => {
       if (err instanceof PlaylistRequestError && (err.status === 401 || err.status === 404)) {
@@ -200,18 +255,51 @@ export default function PlaylistDetailPage() {
     },
   });
 
+  const tracks = optimisticTracks ?? tracksSnapshot?.items ?? [];
+  const versionMismatch = !!playlist && !!tracksSnapshot && playlist.version !== tracksSnapshot.version;
+  const draftVersionMismatch = isEditing && draftBaseVersion !== null && !!playlist && draftBaseVersion !== playlist.version;
+
   const editName = nameDraft ?? playlist?.name ?? "";
   const editDescription = descriptionDraft ?? playlist?.description ?? "";
 
   const reloadAll = async () => {
+    const accessGeneration = queryClient.getQueryData<PlaylistAccessState>(accessQueryKey)?.generation ?? 0;
     setConflictMessage(null);
     setErrorMessage(null);
     setNameDraft(null);
     setDescriptionDraft(null);
-    await Promise.all([refetchDetail(), refetchTracks()]);
+    setIsEditing(false);
+    setDraftBaseVersion(null);
+    const [detail, tracksResult] = await Promise.all([refetchDetail(), refetchTracks()]);
+    if (detail.isSuccess && tracksResult.isSuccess) {
+      queryClient.setQueryData<PlaylistAccessState>(accessQueryKey, (current) =>
+        current && current.generation === accessGeneration ? { ...current, error: null } : current
+      );
+    }
   };
 
-  const handleMutationError = (err: Error, fallback: string) => {
+  const accessDenied = () => {
+    if (queryClient.getQueryData<PlaylistAccessState>(accessQueryKey)?.error) return true;
+    for (const key of [detailQueryKey, tracksQueryKey]) {
+      const state = queryClient.getQueryState(key);
+      const error = state?.status === "error" ? state.error : null;
+      if (error instanceof PlaylistRequestError && (error.status === 401 || error.status === 404)) {
+        recordAccessFailure(error);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const handleMutationError = async (err: Error, fallback: string, playlistNotFound = false) => {
+    if (err instanceof PlaylistRequestError && (err.status === 401 || (playlistNotFound && err.status === 404))) {
+      recordAccessFailure(err);
+      return;
+    }
+    if (err instanceof PlaylistRequestError && err.status === 404) {
+      await Promise.all([refetchDetail(), refetchTracks()]);
+      if (accessDenied()) return;
+    }
     if (err instanceof PlaylistRequestError && err.status === 409) {
       setConflictMessage(
         err.message || "Esta playlist cambió en otra sesión. Recarga los datos para continuar."
@@ -244,18 +332,29 @@ export default function PlaylistDetailPage() {
       }
       return (await res.json()) as { playlist: PlaylistDetail };
     },
-    onSuccess: (updated) => {
-      queryClient.setQueryData(detailQueryKey, updated.playlist);
+    onSuccess: async (updated, variables) => {
+      if (accessDenied()) return;
+      await queryClient.cancelQueries({ queryKey: tracksQueryKey });
+      if (accessDenied()) return;
+      queryClient.setQueryData<PlaylistDetail>(detailQueryKey, (prev) =>
+        prev && prev.version === variables.expectedVersion ? updated.playlist : prev
+      );
+      queryClient.setQueryData<PlaylistTracksSnapshot>(tracksQueryKey, (prev) =>
+        prev && prev.version === variables.expectedVersion ? { ...prev, version: updated.playlist.version } : prev
+      );
       queryClient.invalidateQueries({ queryKey: detailQueryKey });
+      queryClient.invalidateQueries({ queryKey: tracksQueryKey });
       queryClient.invalidateQueries({ queryKey: listQueryKey });
       setIsEditing(false);
+      setDraftBaseVersion(null);
       setNameDraft(null);
       setDescriptionDraft(null);
       showTransientNotice("Información actualizada.");
     },
     onError: (err: Error) => {
-      handleMutationError(err, "No se pudo actualizar la información de la playlist.");
+      return handleMutationError(err, "No se pudo actualizar la información de la playlist.", true);
     },
+    onSettled: () => { mutationLockRef.current = false; },
   });
 
   const reorderMutation = useMutation({
@@ -280,34 +379,27 @@ export default function PlaylistDetailPage() {
       }
       return (await res.json()) as { ok: boolean; version: number; trackIds: string[] };
     },
-    onMutate: async (payload) => {
-      await queryClient.cancelQueries({ queryKey: tracksQueryKey });
-      const previousTracks = queryClient.getQueryData<PlaylistTrackItem[]>(tracksQueryKey);
-      if (previousTracks) {
-        const byId = new Map(previousTracks.map((t) => [t.id, t]));
-        const nextTracks = payload.orderedTrackIds
-          .map((id, index) => {
-            const item = byId.get(id);
-            return item ? { ...item, position: index } : null;
-          })
-          .filter((item): item is PlaylistTrackItem => item !== null);
-        queryClient.setQueryData(tracksQueryKey, nextTracks);
-      }
-      return { previousTracks };
-    },
-    onSuccess: (result) => {
+    onSuccess: (result, variables) => {
+      if (accessDenied()) return;
+      queryClient.setQueryData<PlaylistTracksSnapshot>(tracksQueryKey, (prev) => {
+        if (!prev || prev.version !== variables.expectedVersion || result.trackIds.length !== prev.items.length) return prev;
+        const byId = new Map(prev.items.map((item) => [item.id, item]));
+        if (new Set(result.trackIds).size !== prev.items.length || result.trackIds.some((id) => !byId.has(id))) return prev;
+        return { version: result.version, items: result.trackIds.map((id, position) => ({ ...byId.get(id)!, position })) };
+      });
       queryClient.setQueryData<PlaylistDetail>(detailQueryKey, (prev) =>
-        prev ? { ...prev, version: result.version } : prev
+        prev && prev.version === variables.expectedVersion ? { ...prev, version: result.version } : prev
       );
       queryClient.invalidateQueries({ queryKey: tracksQueryKey });
       queryClient.invalidateQueries({ queryKey: detailQueryKey });
       showTransientNotice("Orden guardado.");
     },
-    onError: (err: Error, _, context) => {
-      if (context?.previousTracks) {
-        queryClient.setQueryData(tracksQueryKey, context.previousTracks);
-      }
-      handleMutationError(err, "No se pudo guardar el nuevo orden.");
+    onError: (err: Error) => {
+      return handleMutationError(err, "No se pudo guardar el nuevo orden.", true);
+    },
+    onSettled: () => {
+      setOptimisticTracks(null);
+      mutationLockRef.current = false;
     },
   });
 
@@ -343,9 +435,13 @@ export default function PlaylistDetailPage() {
         remainingCount: number;
       };
     },
-    onSuccess: (result) => {
+    onSuccess: (result, variables) => {
+      if (accessDenied()) return;
+      queryClient.setQueryData<PlaylistTracksSnapshot>(tracksQueryKey, (prev) =>
+        prev && prev.version === variables.expectedVersion ? { version: result.version, items: prev.items.filter((item) => item.id !== result.trackId).map((item, position) => ({ ...item, position })) } : prev
+      );
       queryClient.setQueryData<PlaylistDetail>(detailQueryKey, (prev) =>
-        prev
+        prev && prev.version === variables.expectedVersion
           ? {
               ...prev,
               version: result.version,
@@ -359,10 +455,11 @@ export default function PlaylistDetailPage() {
       showTransientNotice("Canción quitada de la playlist.");
     },
     onError: (err: Error) => {
-      handleMutationError(err, "No se pudo quitar la canción de la playlist.");
+      return handleMutationError(err, "No se pudo quitar la canción de la playlist.");
     },
     onSettled: () => {
       setRemovingTrackId(null);
+      mutationLockRef.current = false;
     },
   });
 
@@ -390,9 +487,10 @@ export default function PlaylistDetailPage() {
         trackCount: number;
       };
     },
-    onSuccess: (result) => {
+    onSuccess: (result, variables) => {
+      if (accessDenied()) return;
       queryClient.setQueryData<PlaylistDetail>(detailQueryKey, (prev) =>
-        prev
+        prev && prev.version === variables.expectedVersion
           ? {
               ...prev,
               version: result.version,
@@ -400,10 +498,9 @@ export default function PlaylistDetailPage() {
             }
           : prev
       );
-      queryClient.setQueryData<PlaylistTrackItem[]>(tracksQueryKey, (prev = []) => [
-        ...prev,
-        result.track,
-      ]);
+      queryClient.setQueryData<PlaylistTracksSnapshot>(tracksQueryKey, (prev) =>
+        prev && prev.version === variables.expectedVersion ? { version: result.version, items: [...prev.items, result.track] } : prev
+      );
       queryClient.invalidateQueries({ queryKey: tracksQueryKey });
       queryClient.invalidateQueries({ queryKey: detailQueryKey });
       queryClient.invalidateQueries({ queryKey: listQueryKey });
@@ -412,15 +509,25 @@ export default function PlaylistDetailPage() {
       );
     },
     onError: (err: Error) => {
-      handleMutationError(err, "No se pudo agregar la canción a la playlist.");
+      return handleMutationError(err, "No se pudo agregar la canción a la playlist.");
     },
     onSettled: () => {
       setAddingRecordingId(null);
+      mutationLockRef.current = false;
     },
   });
 
+  const mutationBlocked = !!accessFailure || draftVersionMismatch || versionMismatch || !!conflictMessage || isTracksError ||
+    updateInfoMutation.isPending || reorderMutation.isPending || removeTrackMutation.isPending || addTrackMutation.isPending;
+
+  const startMutation = (action: () => void) => {
+    if (mutationBlocked || mutationLockRef.current) return;
+    mutationLockRef.current = true;
+    action();
+  };
+
   const handleMove = (index: number, direction: "up" | "down") => {
-    if (tracks.length < 2) return;
+    if (mutationBlocked || !tracksSnapshot || tracks.length < 2) return;
     const targetIndex = direction === "up" ? index - 1 : index + 1;
     if (targetIndex < 0 || targetIndex >= tracks.length) return;
 
@@ -429,9 +536,12 @@ export default function PlaylistDetailPage() {
     updated[index] = updated[targetIndex];
     updated[targetIndex] = current;
 
-    reorderMutation.mutate({
-      orderedTrackIds: updated.map((item) => item.id),
-      expectedVersion: playlist?.version,
+    startMutation(() => {
+      setOptimisticTracks(updated);
+      reorderMutation.mutate({
+        orderedTrackIds: updated.map((item) => item.id),
+        expectedVersion: tracksSnapshot.version,
+      });
     });
   };
 
@@ -518,11 +628,15 @@ export default function PlaylistDetailPage() {
     );
   }
 
-  const activeError = detailError || tracksError;
+  const accessError = accessFailure || [isDetailError ? detailError : null, isTracksError ? tracksError : null].find(
+    (error) => error instanceof PlaylistRequestError && (error.status === 401 || error.status === 404)
+  );
+  const activeError = accessError || detailError || tracksError;
   const isNotFound =
     activeError instanceof PlaylistRequestError && activeError.status === 404;
 
-  if (isDetailError || isTracksError) {
+  const isAccessError = !!accessError;
+  if (isAccessError || isDetailError || (isTracksError && !tracksSnapshot)) {
     return (
       <AppShell
         title={isNotFound ? "Playlist no encontrada" : "Detalle de playlist"}
@@ -541,12 +655,17 @@ export default function PlaylistDetailPage() {
             title="No encontramos esta playlist"
             description="Puede que haya sido eliminada o que pertenezca a otra cuenta."
             action={
-              <Link
-                href="/playlists"
-                className="min-h-[44px] inline-flex items-center bg-[var(--clay)] px-4 py-2 text-sm font-bold text-[var(--forest)] hover:bg-[var(--cream)]"
-              >
-                Volver a mis playlists
-              </Link>
+              <div className="flex flex-wrap justify-center gap-3">
+                <button type="button" onClick={() => void reloadAll()} className="min-h-[44px] border border-[var(--olive)] px-4 py-2 text-sm text-[var(--cream)]">
+                  Recargar lista
+                </button>
+                <Link
+                  href="/playlists"
+                  className="min-h-[44px] inline-flex items-center bg-[var(--clay)] px-4 py-2 text-sm font-bold text-[var(--forest)] hover:bg-[var(--cream)]"
+                >
+                  Volver a mis playlists
+                </Link>
+              </div>
             }
           />
         ) : (
@@ -590,6 +709,7 @@ export default function PlaylistDetailPage() {
                 type="button"
                 onClick={() => {
                   setIsEditing((prev) => !prev);
+                  setDraftBaseVersion(isEditing ? null : playlist.version);
                   setNameDraft(null);
                   setDescriptionDraft(null);
                 }}
@@ -602,12 +722,12 @@ export default function PlaylistDetailPage() {
         </div>
       }
     >
-      {conflictMessage && (
+      {(conflictMessage || draftVersionMismatch || versionMismatch || isTracksError) && (
         <div
           role="alert"
           className="mb-6 flex flex-col gap-3 border-2 border-[var(--copper)] bg-[#3c2d23] p-4 text-sm text-[var(--cream)] sm:flex-row sm:items-center sm:justify-between"
         >
-          <span>! {conflictMessage}</span>
+          <span>! {conflictMessage || (isTracksError && tracksError instanceof Error ? tracksError.message : "La playlist cambió mientras se cargaban las canciones. Recarga la lista.")}</span>
           <button
             type="button"
             onClick={() => void reloadAll()}
@@ -651,11 +771,11 @@ export default function PlaylistDetailPage() {
                 setErrorMessage("La descripción no puede superar los 1000 caracteres.");
                 return;
               }
-              updateInfoMutation.mutate({
+              startMutation(() => updateInfoMutation.mutate({
                 name: cleanName,
                 description: cleanDesc ? cleanDesc : null,
-                expectedVersion: playlist.version,
-              });
+                expectedVersion: draftBaseVersion ?? undefined,
+              }));
             }}
             className="space-y-4"
           >
@@ -691,7 +811,7 @@ export default function PlaylistDetailPage() {
             <div className="flex flex-wrap gap-2">
               <button
                 type="submit"
-                disabled={updateInfoMutation.isPending || !editName.trim()}
+                disabled={mutationBlocked || updateInfoMutation.isPending || !editName.trim()}
                 className="min-h-[44px] bg-[var(--clay)] px-5 py-2 text-sm font-bold text-[var(--forest)] hover:bg-[var(--cream)] disabled:opacity-50"
               >
                 {updateInfoMutation.isPending ? "Guardando..." : "Guardar cambios"}
@@ -700,6 +820,7 @@ export default function PlaylistDetailPage() {
                 type="button"
                 onClick={() => {
                   setIsEditing(false);
+                  setDraftBaseVersion(null);
                   setNameDraft(null);
                   setDescriptionDraft(null);
                 }}
@@ -823,12 +944,12 @@ export default function PlaylistDetailPage() {
 
                         <button
                           type="button"
-                          disabled={alreadyInPlaylist || addTrackMutation.isPending}
+                          disabled={mutationBlocked || alreadyInPlaylist || addTrackMutation.isPending}
                           onClick={() =>
-                            addTrackMutation.mutate({
+                            startMutation(() => addTrackMutation.mutate({
                               recordingId: song.id,
                               expectedVersion: playlist.version,
-                            })
+                            }))
                           }
                           aria-label={
                             alreadyInPlaylist
@@ -928,7 +1049,7 @@ export default function PlaylistDetailPage() {
                     <div className="flex flex-wrap items-center gap-2 pl-7 sm:pl-0">
                       <button
                         type="button"
-                        disabled={idx === 0 || reorderMutation.isPending || removeTrackMutation.isPending}
+                        disabled={mutationBlocked || idx === 0 || reorderMutation.isPending || removeTrackMutation.isPending}
                         onClick={() => handleMove(idx, "up")}
                         aria-label={`Subir ${displayTitle}`}
                         className="min-h-[44px] border border-[var(--olive)] px-3 py-2 text-xs text-[var(--cream)] hover:border-[var(--clay)] hover:text-[var(--clay)] disabled:opacity-30"
@@ -938,7 +1059,7 @@ export default function PlaylistDetailPage() {
                       <button
                         type="button"
                         disabled={
-                          idx === tracks.length - 1 ||
+                          mutationBlocked || idx === tracks.length - 1 ||
                           reorderMutation.isPending ||
                           removeTrackMutation.isPending
                         }
@@ -950,12 +1071,12 @@ export default function PlaylistDetailPage() {
                       </button>
                       <button
                         type="button"
-                        disabled={removeTrackMutation.isPending || reorderMutation.isPending}
+                        disabled={mutationBlocked || removeTrackMutation.isPending || reorderMutation.isPending}
                         onClick={() =>
-                          removeTrackMutation.mutate({
+                          startMutation(() => removeTrackMutation.mutate({
                             trackId: item.id,
                             expectedVersion: playlist.version,
-                          })
+                          }))
                         }
                         aria-label={`Quitar ${displayTitle} de la playlist`}
                         className="min-h-[44px] border border-[var(--destructive)] px-3 py-2 text-xs font-bold text-[var(--destructive)] hover:bg-[var(--destructive)] hover:text-[var(--forest)] disabled:opacity-50"

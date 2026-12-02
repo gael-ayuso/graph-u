@@ -26,6 +26,7 @@ interface PlaylistsPageResponse {
     offset: number;
     hasMore: boolean;
     nextOffset: number | null;
+    nextCursor?: string | null;
   };
 }
 
@@ -41,10 +42,13 @@ class PlaylistHttpError extends Error {
 
 async function fetchAllUserPlaylists(): Promise<PlaylistSummary[]> {
   const allItems: PlaylistSummary[] = [];
-  let offset = 0;
+  let cursor: string | null = null;
+  const seenCursors = new Set<string>();
 
-  while (allItems.length < 500) {
-    const res = await fetch(`/api/me/playlists?limit=100&offset=${offset}`, {
+  while (true) {
+    const params = new URLSearchParams({ limit: "100", cursorMode: "1" });
+    if (cursor) params.set("cursor", cursor);
+    const res = await fetch(`/api/me/playlists?${params}`, {
       cache: "no-store",
     });
 
@@ -67,10 +71,15 @@ async function fetchAllUserPlaylists(): Promise<PlaylistSummary[]> {
     const page = (await res.json()) as PlaylistsPageResponse;
     allItems.push(...(page.items ?? []));
 
-    if (!page.pagination?.hasMore || page.pagination.nextOffset === null) {
+    if (!page.pagination.hasMore) {
       break;
     }
-    offset = page.pagination.nextOffset;
+    const nextCursor = page.pagination.nextCursor;
+    if (!nextCursor || seenCursors.has(nextCursor)) {
+      throw new PlaylistHttpError("No se pueden cargar todas tus playlists.", 503);
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
 
   return allItems;

@@ -310,7 +310,7 @@ def test_unavailable_seed_failures_do_not_block_healthy_seeds(client, monkeypatc
     assert rec_ids == {uid(401), uid(501)}
 
     by_seed = {r["seedId"]: r for r in data["seedResults"]}
-    assert by_seed[s_bad_profile]["status"] == "unavailable"
+    assert by_seed[s_bad_profile]["status"] == "not_found"
     assert by_seed[s_bad_profile]["artistId"] is None
     assert by_seed[s_bad_profile]["searchLimited"] is False
     assert by_seed[s_bad_tags]["status"] == "unavailable"
@@ -987,7 +987,11 @@ def test_exclude_recordings_and_versions_canonicalize_and_keep_other_artists(cli
     assert [r["song"]["id"] for r in resp_unknown.json()["recommendations"]] == [rec_other_recording_unknown_artist]
 
 
-def test_preselection_filtering_drives_album_fallback_and_respects_catalog_quota(client, monkeypatch) -> None:
+@pytest.mark.parametrize("use_feedback", [False, True])
+def test_preselection_filtering_drives_album_fallback_and_respects_catalog_quota(client, monkeypatch, use_feedback) -> None:
+    if use_feedback:
+        monkeypatch.setenv("MUSICBRAINZ_DATABASE_URL", "postgresql://localhost/feedback_fixture")
+        monkeypatch.setattr(mb.mb_db, "is_active", lambda _: True)
     s1 = uid(1)
     a_seed = uid(10)
     a_fallback = uid(11)
@@ -1047,7 +1051,12 @@ def test_preselection_filtering_drives_album_fallback_and_respects_catalog_quota
         "/api/recommendations",
         json={
             "seeds": [s1],
-            "excludeRecordings": [hint_seen_1["id"], hint_only_seen["id"]],
+            "excludeRecordings": [hint_only_seen["id"]] + (
+                [uid(i) for i in range(1000, 1199)] if use_feedback else [hint_seen_1["id"]]
+            ),
+            "rejectedRecordingIds": (
+                [uid(i) for i in range(2000, 2201)] + [hint_seen_1["id"].upper()] if use_feedback else []
+            ),
             "excludeVersions": [{"artistId": a_fallback, "title": "  HINT SEEN 2 "}],
             "limit": 10,
         },

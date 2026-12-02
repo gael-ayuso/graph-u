@@ -106,9 +106,9 @@ def test_content_filter_backfills_and_shares_checks_between_branches(client, tra
 def test_failed_metadata_without_backfill_reports_unavailable(client, monkeypatch, tracks):
     monkeypatch.setattr(mb, "similar_songs", lambda _: ((song_dict(uid(102), "Unknown", "Artist"), 0.9, uid(20)),))
     monkeypatch.setattr(mb, "album_tracks", lambda _: [])
-    data = client.post("/api/recommendations", json={"seeds": [uid(1)], "allowExplicit": False}).json()
-    assert data["recommendations"] == []
-    assert data["seedResults"][0]["status"] == "unavailable"
+    response = client.post("/api/recommendations", json={"seeds": [uid(1)], "allowExplicit": False})
+    assert response.status_code == 503
+    assert response.json()["code"] == "RECOMMENDATION_CATALOG_UNAVAILABLE"
 
 
 def test_deadline_blocks_checks_and_marks_search_limited(monkeypatch):
@@ -117,6 +117,27 @@ def test_deadline_blocks_checks_and_marks_search_limited(monkeypatch):
     monkeypatch.setattr(main.time, "monotonic", lambda: 2.0)
     monkeypatch.setattr(mb, "recording_check", lambda _: pytest.fail("lookup beyond deadline"))
     assert list(main._branch_queue(branch, set(), {uid(1)}, {}, 1, 1, 1.0, Random(0), allow_explicit=False)) == []
+    assert branch["searchLimited"] is True
+
+
+def test_deadline_blocks_lastfm_identity_lookup(monkeypatch):
+    seed, artist, candidate = uid(1), uid(20), uid(100)
+    branch = {"song": song_dict(seed, "Seed", "Seed artist"), "tags": {}, "artistId": None}
+    now = 0.0
+
+    def similar_songs(_song):
+        nonlocal now
+        now = 2.0
+        return ((song_dict(candidate, "Last.fm suggestion", "Candidate artist"), 0.9, artist),)
+
+    monkeypatch.setattr(main.time, "monotonic", lambda: now)
+    monkeypatch.setattr(mb, "similar_songs", similar_songs)
+    monkeypatch.setattr(mb, "resolve_recording_ids", lambda _: pytest.fail("identity lookup beyond deadline"))
+    queue = main._branch_queue(
+        branch, set(), {seed}, {}, 1, 1, 1.0, Random(0), resolve_candidates=True,
+    )
+    assert list(queue) == []
+    assert branch["hints"]
     assert branch["searchLimited"] is True
 
 

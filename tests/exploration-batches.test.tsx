@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { clickButton, createMemoryStorage, createWindowEventMock, deferred, findButtons, findHostNodes, getTextContent, jsonResponse, reactTestRuntime, type HostNode, type VElement } from "./helpers/recommendation-library-harness";
 import { buildExplorationResponse, createMultiBatchFixtures, makeSong, makeUuid } from "./fixtures/recommendation-exploration";
+import { buildPageRankResponse } from "./fixtures/graph-pagerank";
 
 vi.mock("react", async () => {
   const { reactTestRuntime: runtime } = await import("./helpers/recommendation-library-harness");
@@ -79,12 +80,86 @@ describe("T4 shared exploration controls and batches", () => {
   });
   afterEach(() => { reactTestRuntime.unmount(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
+  it.each([
+    { strategy: "tfidf_cosine", preferences: { discoveryMode: "adventurous", preferredTags: [] } },
+    { strategy: "tfidf_cosine", preferences: { discoveryMode: "balanced", preferredTags: ["rock"] } },
+    { strategy: "weighted_hybrid", preferences: { discoveryMode: "adventurous", preferredTags: [] } },
+    { strategy: "weighted_hybrid", preferences: { discoveryMode: "balanced", preferredTags: ["rock"] } },
+  ])("checks incompatible $strategy preferences before starting", async ({ strategy, preferences }) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/me/saved-recommendations") return jsonResponse({ songs: [] });
+      if (url === "/api/preferences") return jsonResponse({ preferences });
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await mount(<App screen="demo" />);
+    const selector = findHostNodes(tree(), (node) => node.tag === "select" && getTextContent(node).includes("TF-IDF"))[0];
+    (selector.props.onChange as (event: unknown) => void)({ target: { value: strategy } });
+    await reactTestRuntime.flush();
+    clickButton(button("Iniciar desde Mi lista"));
+    await reactTestRuntime.flush();
+    expect(text()).toContain("requiere el modo equilibrado y ninguna etiqueta preferida");
+    expect(fetchMock.mock.calls.some(([url]) => String(url) === "/api/recommendations")).toBe(false);
+    expect(findHostNodes(tree(), (node) => node.tag === "a" && node.props.href === "/perfil")).toHaveLength(1);
+    clickButton(button("Elegir híbrida"));
+    await reactTestRuntime.flush();
+    expect(text()).not.toContain("requiere el modo equilibrado y ninguna etiqueta preferida");
+  });
+
+  it("starts TF-IDF after checking compatible preferences", async () => {
+    const requests: Record<string, unknown>[] = [];
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/me/saved-recommendations") return jsonResponse({ songs: [] });
+      if (url === "/api/preferences") return jsonResponse({ preferences: { discoveryMode: "balanced", preferredTags: [] } });
+      if (url === "/api/recommendations") { requests.push(JSON.parse(String(init?.body))); return jsonResponse({ ...fixtures.responses.batch1, strategy: "tfidf_cosine" }); }
+      if (url === "/api/me/recommendation-feedback") return jsonResponse({ votes: Object.fromEntries(JSON.parse(String(init?.body)).recordingIds.map((id: string) => [id, null])) });
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await mount(<App screen="demo" />);
+    const selector = findHostNodes(tree(), (node) => node.tag === "select" && getTextContent(node).includes("TF-IDF"))[0];
+    (selector.props.onChange as (event: unknown) => void)({ target: { value: "tfidf_cosine" } });
+    await reactTestRuntime.flush();
+    clickButton(button("Iniciar desde Mi lista"));
+    await reactTestRuntime.flush();
+    expect(requests).toHaveLength(1);
+    expect(requests[0].strategy).toBe("tfidf_cosine");
+    expect(text()).toContain("Tanda 1");
+  });
+
+  it("starts the strategy selected in the PageRank option", async () => {
+    const requests: Record<string, unknown>[] = [];
+    const response = buildPageRankResponse(fixtures.originals, makeSong(91), makeUuid(90, 1), {
+      requestId: makeUuid(90, 2), resultId: makeUuid(90, 3),
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/me/saved-recommendations") return jsonResponse({ songs: [] });
+      if (url === "/api/preferences") return jsonResponse({ preferences: { discoveryMode: "balanced", preferredTags: [] } });
+      if (url === "/api/recommendations") { requests.push(JSON.parse(String(init?.body))); return jsonResponse(response); }
+      if (url === "/api/me/recommendation-feedback") return jsonResponse({ votes: {} });
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await mount(<App screen="demo" />);
+    const [selector] = findHostNodes(tree(), (node) => node.tag === "select" && getTextContent(node).includes("Relaciones de MusicBrainz"));
+    (selector.props.onChange as (event: unknown) => void)({ target: { value: "graph_pagerank" } });
+    await reactTestRuntime.flush();
+    clickButton(button("Iniciar desde Mi lista"));
+    await reactTestRuntime.flush();
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ strategy: "graph_pagerank", seeds: fixtures.originals.map((song) => song.id) });
+    expect(text()).toContain("Estrategia actual: Relaciones de MusicBrainz");
+    expect(text()).toContain("Tanda 1");
+  });
+
   it("shares pending state across screens, selects from different batches, and keeps each card's request context", async () => {
     const pending = deferred<Response>();
     const requests: { seeds: string[] }[] = [];
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/me/saved-recommendations") return Promise.resolve(jsonResponse({ songs: [] }));
+      if (url === "/api/me/recommendation-feedback") return Promise.resolve(jsonResponse({ votes: Object.fromEntries(JSON.parse(String(init?.body)).recordingIds.map((id: string) => [id, null])) }));
       if (url === "/api/recommendations") {
         requests.push(JSON.parse(String(init?.body)));
         return requests.length === 1 ? Promise.resolve(jsonResponse(fixtures.responses.batch1)) : requests.length === 2 ? pending.promise : Promise.resolve(jsonResponse(fixtures.responses.batch3Combined));
@@ -391,6 +466,90 @@ describe("T4 shared exploration controls and batches", () => {
     expect(requests.at(-1)?.seeds).toEqual(guest.originals.map((song) => song.id));
     expect(text()).toContain(kind === "start" ? "Tanda 1" : "Tanda 2");
   });
+
+  it("shows the named TF-IDF tag source next to the matched tags", async () => {
+    const example = createMultiBatchFixtures("guest");
+    useAuthMock.mockReturnValue({ isLoaded: true, userId: null });
+    const [seed] = example.originals;
+    const response = buildExplorationResponse({
+      seeds: example.originals,
+      recommendations: [{
+        song: example.recommendations.rec1,
+        artistId: makeUuid(8, 1),
+        reasons: [{
+          seedId: seed.id,
+          score: 0.9,
+          sharedTags: ["house"],
+          signals: [],
+          tagSource: { type: "album", id: makeUuid(8, 2), name: "Álbum de prueba" },
+        }],
+      }],
+    });
+    fetchMock.mockResolvedValue(jsonResponse({ ...response, strategy: "tfidf_cosine" }));
+    await mount(<App screen="demo" />);
+    const selector = findHostNodes(tree(), (node) => node.tag === "select" && getTextContent(node).includes("TF-IDF"))[0];
+    (selector.props.onChange as (event: unknown) => void)({ target: { value: "tfidf_cosine" } });
+    await reactTestRuntime.flush();
+    clickButton(button("Iniciar desde Mi lista"));
+    await reactTestRuntime.flush();
+    expect(text()).toContain("Etiquetas del álbum «Álbum de prueba».");
+    expect(text()).toContain("#house");
+  });
+
+  it.each(["manual", "favorites"] as const)(
+    "offers a new hybrid exploration with the same %s songs when TF-IDF lacks tags",
+    async (source) => {
+      const signedIn = source === "favorites";
+      const example = createMultiBatchFixtures(signedIn ? "user" : "guest");
+      useAuthMock.mockReturnValue({ isLoaded: true, userId: signedIn ? "user-a" : null });
+      const empty = buildExplorationResponse({
+        requestId: signedIn ? makeUuid(9, 6) : undefined,
+        seeds: example.originals,
+        recommendations: [],
+        seedStatuses: Object.fromEntries(example.originals.map((song) => [song.id, { status: "no_vector" }])),
+      });
+      const requests: { seeds?: string[]; strategy?: string; source?: string; idempotencyKey?: string }[] = [];
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/me/saved-recommendations") return jsonResponse({ songs: [] });
+        if (url === "/api/preferences") return jsonResponse({ preferences: { discoveryMode: "balanced", preferredTags: [] } });
+        expect(url).toBe("/api/recommendations");
+        requests.push(JSON.parse(String(init?.body)));
+        if (requests.length > 1) return jsonResponse(example.responses.batch1);
+        return jsonResponse({
+          ...empty,
+          strategy: "tfidf_cosine",
+          ...(signedIn ? {
+            resolvedSeeds: example.originals.map((song) => ({ recordingId: song.id, song, sources: [{ type: "favoriteRecording" }] })),
+          } : {}),
+        });
+      });
+      await mount(<App screen="demo" />);
+      const selector = findHostNodes(tree(), (node) => node.tag === "select" && getTextContent(node).includes("TF-IDF"))[0];
+      (selector.props.onChange as (event: unknown) => void)({ target: { value: "tfidf_cosine" } });
+      await reactTestRuntime.flush();
+      clickButton(button(signedIn ? "Desde mis favoritos" : "Iniciar desde Mi lista"));
+      await reactTestRuntime.flush();
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0].strategy).toBe("tfidf_cosine");
+      expect(text()).toContain("MusicBrainz no tiene etiquetas aprovechables");
+      expect(findButtons(tree(), "Volver a intentar")).toHaveLength(0);
+      expect(text()).toContain("Sin etiquetas suficientes");
+      clickButton(button("Iniciar exploración híbrida con estas canciones"));
+      await reactTestRuntime.flush();
+
+      expect(requests).toHaveLength(2);
+      expect(requests[1].strategy ?? "hybrid").toBe("hybrid");
+      expect(requests[1].seeds).toEqual(example.originals.map((song) => song.id));
+      expect(requests[1].source).toBeUndefined();
+      if (signedIn) {
+        expect(requests[1].idempotencyKey).toBeDefined();
+        expect(requests[1].idempotencyKey).not.toBe(requests[0].idempotencyKey);
+      }
+      expect(text()).toContain("Tanda 1");
+    },
+  );
 
   it("keeps selection and history visible after an error and an empty retry", async () => {
     const guest = createMultiBatchFixtures("guest");

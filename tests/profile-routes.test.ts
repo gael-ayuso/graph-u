@@ -43,6 +43,7 @@ const {
     userFavoriteArtist: { deleteMany: vi.fn() },
     playlist: { deleteMany: vi.fn() },
     userFeedback: { deleteMany: vi.fn() },
+    userRecordingFeedback: { deleteMany: vi.fn() },
     recommendationEvent: { deleteMany: vi.fn() },
     recommendationRequest: { deleteMany: vi.fn() },
   };
@@ -713,7 +714,7 @@ describe("app/api/profile/route.ts", () => {
       );
     });
 
-    it("locks user, purges all 7 child tables, soft-deletes user, and then deletes Clerk user", async () => {
+    it("locks user, purges all 8 child tables, soft-deletes user, and then deletes Clerk user", async () => {
       const response = await deleteProfile();
 
       expect(response.status).toBe(200);
@@ -740,6 +741,7 @@ describe("app/api/profile/route.ts", () => {
       expect(tx.userFavoriteArtist.deleteMany).toHaveBeenCalledWith(expectedWhere);
       expect(tx.playlist.deleteMany).toHaveBeenCalledWith(expectedWhere);
       expect(tx.userFeedback.deleteMany).toHaveBeenCalledWith(expectedWhere);
+      expect(tx.userRecordingFeedback.deleteMany).toHaveBeenCalledWith(expectedWhere);
       expect(tx.recommendationEvent.deleteMany).toHaveBeenCalledWith(expectedWhere);
       expect(tx.recommendationRequest.deleteMany).toHaveBeenCalledWith(expectedWhere);
       expect(tx.user.update).toHaveBeenCalledWith({
@@ -1047,7 +1049,7 @@ describe("lib/users/sync.ts (syncProfile & purgeUserData)", () => {
     ]);
   });
 
-  it("runs inside $transaction and purges all 7 child tables on user.deleted snapshots", async () => {
+  it("runs inside $transaction and purges all 8 child tables on user.deleted snapshots", async () => {
     const deletedRow = {
       ...baseUser,
       email: null,
@@ -1089,11 +1091,12 @@ describe("lib/users/sync.ts (syncProfile & purgeUserData)", () => {
     expect(tx.userFavoriteArtist.deleteMany).toHaveBeenCalledWith(expectedWhere);
     expect(tx.playlist.deleteMany).toHaveBeenCalledWith(expectedWhere);
     expect(tx.userFeedback.deleteMany).toHaveBeenCalledWith(expectedWhere);
+    expect(tx.userRecordingFeedback.deleteMany).toHaveBeenCalledWith(expectedWhere);
     expect(tx.recommendationEvent.deleteMany).toHaveBeenCalledWith(expectedWhere);
     expect(tx.recommendationRequest.deleteMany).toHaveBeenCalledWith(expectedWhere);
   });
 
-  it("purgeUserData deletes all 7 child tables scoped by userId", async () => {
+  it("purgeUserData deletes all 8 child tables scoped by userId", async () => {
     await purgeUserData(tx, "target-user-id");
 
     const expectedWhere = { where: { userId: "target-user-id" } };
@@ -1102,6 +1105,7 @@ describe("lib/users/sync.ts (syncProfile & purgeUserData)", () => {
     expect(tx.userFavoriteArtist.deleteMany).toHaveBeenCalledWith(expectedWhere);
     expect(tx.playlist.deleteMany).toHaveBeenCalledWith(expectedWhere);
     expect(tx.userFeedback.deleteMany).toHaveBeenCalledWith(expectedWhere);
+    expect(tx.userRecordingFeedback.deleteMany).toHaveBeenCalledWith(expectedWhere);
     expect(tx.recommendationEvent.deleteMany).toHaveBeenCalledWith(expectedWhere);
     expect(tx.recommendationRequest.deleteMany).toHaveBeenCalledWith(expectedWhere);
   });

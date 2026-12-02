@@ -128,6 +128,54 @@ describe("T2 RecommendationLibrary context and components", () => {
     vi.clearAllMocks();
   });
 
+  it("keeps votes disabled until confirmed and offers retry when the read fails", async () => {
+    let library!: ReturnType<typeof useRecommendationLibrary>;
+    const first = deferred<Response>();
+    fetchMock.mockImplementationOnce(async () => jsonResponse({ songs: [] }));
+    function Probe() {
+      library = useRecommendationLibrary();
+      return <RecommendationActions recommendation={makeRecommendation(songA, "res-a")} requestId="req-a" showStatus />;
+    }
+    await mountApp(<RecommendationLibraryProvider><Probe /></RecommendationLibraryProvider>);
+    let group = findActionGroup(reactTestRuntime.getTree(), songA)!;
+    expect(findButtons(group, "Me gusta")[0].props.disabled).toBe(true);
+    fetchMock.mockImplementationOnce(() => first.promise);
+    const read = library.refreshVotes([songA.id], new AbortController().signal);
+    first.resolve(jsonResponse({ error: "Temporal" }, 503));
+    await read; await reactTestRuntime.flush();
+    expect(getTextContent(reactTestRuntime.getTree())).toContain("No se pudo cargar tu evaluación");
+    group = findActionGroup(reactTestRuntime.getTree(), songA)!;
+    expect(findButtons(group, "Me gusta")[0].props.disabled).toBe(true);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ votes: { [songA.id]: "LIKE" } }));
+    clickButton(findButtons(reactTestRuntime.getTree(), "Reintentar evaluación")[0]);
+    await reactTestRuntime.flush();
+    group = findActionGroup(reactTestRuntime.getTree(), songA)!;
+    expect(findButtons(group, "Me gusta")[0].props.disabled).toBe(false);
+    expect(findButtons(group, "Me gusta")[0].props["aria-pressed"]).toBe(true);
+  });
+
+  it("sends the authorized recommendation identifiers when adding to a playlist", async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/me/saved-recommendations") return jsonResponse({ songs: [] });
+      if (url.startsWith("/api/me/playlists?")) return jsonResponse({ items: [{ id: "playlist-1", name: "Favoritas", version: 3 }], pagination: { hasMore: false } });
+      if (url === "/api/me/playlists/playlist-1/tracks") return jsonResponse({});
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await mountApp(<RecommendationLibraryProvider><RecommendationActions recommendation={makeRecommendation(songA, "res-a")} requestId="req-a" /></RecommendationLibraryProvider>);
+    clickButton(findButtons(reactTestRuntime.getTree(), "Añadir a playlist")[0]);
+    await reactTestRuntime.flush();
+    const select = findHostNodes(reactTestRuntime.getTree(), (node) => node.tag === "select")[0];
+    (select.props.onChange as (event: unknown) => void)({ target: { value: "playlist-1" } });
+    await reactTestRuntime.flush();
+    clickButton(findButtons(reactTestRuntime.getTree(), "Añadir")[0]);
+    await reactTestRuntime.flush();
+    expect(fetchMock).toHaveBeenCalledWith("/api/me/playlists/playlist-1/tracks", expect.objectContaining({
+      body: JSON.stringify({ recordingId: songA.id, expectedVersion: 3, requestId: "req-a", resultId: "res-a" }),
+    }));
+    expect(getTextContent(reactTestRuntime.getTree())).toContain("Añadida a Favoritas.");
+  });
+
   it("requires RecommendationLibraryProvider for useRecommendationLibrary and renders null for RecommendationActions outside it", async () => {
     function OrphanHookConsumer() {
       useRecommendationLibrary();
@@ -257,11 +305,12 @@ describe("T2 RecommendationLibrary context and components", () => {
     expect(panelText).not.toContain(`Quitar ${songA.title} de guardadas`);
   });
 
-  it("keeps authenticated votes independent per (requestId, resultId), even when the same song appears in two batches", async () => {
+  it("shares the current vote across batches and undoes it through the selected card", async () => {
     const recBatch1 = makeRecommendation(songA, "res-1");
     const recBatch2SameSong = makeRecommendation(songA, "res-2");
     const recBatch2Other = makeRecommendation(songB, "res-3");
     let capturedVotes: Record<string, "LIKE" | "DISLIKE" | null> = {};
+    let library!: ReturnType<typeof useRecommendationLibrary>;
 
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -276,7 +325,8 @@ describe("T2 RecommendationLibrary context and components", () => {
     });
 
     function Probe() {
-      capturedVotes = useRecommendationLibrary().votes;
+      library = useRecommendationLibrary();
+      capturedVotes = library.votes;
       return (
         <>
           <RecommendationActions recommendation={recBatch1} requestId="req-1" />
@@ -291,6 +341,9 @@ describe("T2 RecommendationLibrary context and components", () => {
         <Probe />
       </RecommendationLibraryProvider>,
     );
+    fetchMock.mockResolvedValueOnce(jsonResponse({ votes: { [songA.id]: null, [songB.id]: null } }));
+    await library.refreshVotes([songA.id, songB.id], new AbortController().signal);
+    await reactTestRuntime.flush();
 
     let tree = reactTestRuntime.getTree();
     let songAGroups = findActionGroups(tree, songA);
@@ -311,26 +364,24 @@ describe("T2 RecommendationLibrary context and components", () => {
     await reactTestRuntime.flush();
 
     expect(capturedVotes).toEqual({
-      "req-1:res-1": "LIKE",
-      "req-2:res-2": "DISLIKE",
-      "req-2:res-3": "LIKE",
+      [songA.id]: "DISLIKE",
+      [songB.id]: "LIKE",
     });
 
     tree = reactTestRuntime.getTree();
     songAGroups = findActionGroups(tree, songA);
-    expect(findButtons(songAGroups[0], "Me gusta")[0].props["aria-pressed"]).toBe(true);
-    expect(findButtons(songAGroups[0], "No me interesa")[0].props["aria-pressed"]).toBe(false);
+    expect(findButtons(songAGroups[0], "Me gusta")[0].props["aria-pressed"]).toBe(false);
+    expect(findButtons(songAGroups[0], "No me interesa")[0].props["aria-pressed"]).toBe(true);
     expect(findButtons(songAGroups[1], "Me gusta")[0].props["aria-pressed"]).toBe(false);
     expect(findButtons(songAGroups[1], "No me interesa")[0].props["aria-pressed"]).toBe(true);
 
-    // Toggling LIKE again on (req-1, res-1) clears only that result's vote.
-    clickButton(findButtons(songAGroups[0], "Me gusta")[0]);
+    // Undo the current vote using the other result's authorized IDs.
+    clickButton(findButtons(songAGroups[0], "No me interesa")[0]);
     await reactTestRuntime.flush();
 
     expect(capturedVotes).toEqual({
-      "req-1:res-1": null,
-      "req-2:res-2": "DISLIKE",
-      "req-2:res-3": "LIKE",
+      [songA.id]: null,
+      [songB.id]: "LIKE",
     });
     expect(fetchMock).toHaveBeenLastCalledWith(
       "/api/me/recommendations/req-1/feedback",
@@ -441,6 +492,43 @@ describe("T2 RecommendationLibrary context and components", () => {
     expect(latestLib.error).toBe("");
     expect(latestLib.notice).toBe("");
     expect(userASignal?.aborted).toBe(true);
+  });
+
+  it("ignores an earlier vote refresh after undoing or switching accounts", async () => {
+    const staleAfterUndo = deferred<Response>();
+    const staleAfterSwitch = deferred<Response>();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/me/saved-recommendations") return jsonResponse({ songs: [] });
+      if (String(input).endsWith("/feedback")) return jsonResponse({ value: JSON.parse(String(init?.body)).value });
+      throw new Error("Unexpected fetch");
+    });
+    let library!: ReturnType<typeof useRecommendationLibrary>;
+    function Probe() { library = useRecommendationLibrary(); return null; }
+    const app = <RecommendationLibraryProvider><Probe /></RecommendationLibraryProvider>;
+    await mountApp(app);
+    const signal = new AbortController().signal;
+    const rec = makeRecommendation(songA, "res-a");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ votes: { [songA.id]: "DISLIKE" } }));
+    await library.refreshVotes([songA.id], signal);
+    expect(library.votes[songA.id]).toBe("DISLIKE");
+    fetchMock.mockImplementationOnce(() => staleAfterUndo.promise);
+    const pendingRead = library.refreshVotes([songA.id], signal);
+    await library.act(rec, "req-a", "DISLIKE");
+    staleAfterUndo.resolve(jsonResponse({ votes: { [songA.id]: "DISLIKE" } }));
+    await pendingRead;
+    await reactTestRuntime.flush();
+    expect(library.votes[songA.id]).toBeNull();
+
+    fetchMock.mockImplementationOnce(() => staleAfterSwitch.promise);
+    const pendingAccountRead = library.refreshVotes([songA.id], signal);
+    useAuthMock.mockReturnValue({ isLoaded: true, userId: "user-b" });
+    await rerenderApp(app);
+    staleAfterSwitch.resolve(jsonResponse({ votes: { [songA.id]: "DISLIKE" } }));
+    await pendingAccountRead;
+    await reactTestRuntime.flush();
+    expect(library.accountScope).toBe("user:user-b");
+    expect(library.votes).toEqual({});
   });
 
   it("ignores late initial load resolution and rejection after switching accounts", async () => {
@@ -831,6 +919,9 @@ describe("T2 RecommendationLibrary context and components", () => {
 
     // While any song is busy, SavedRecommendationsPanel's Quitar buttons are disabled.
     const voteADeferred = deferred<Response>();
+    fetchMock.mockResolvedValueOnce(jsonResponse({ votes: { [songA.id]: null } }));
+    await latestLib.refreshVotes([songA.id], new AbortController().signal);
+    await reactTestRuntime.flush();
     fetchMock.mockImplementationOnce(() => voteADeferred.promise);
     tree = reactTestRuntime.getTree();
     clickButton(findButtons(findActionGroup(tree, songA)!, "Me gusta")[0]);
@@ -848,6 +939,7 @@ describe("T2 RecommendationLibrary context and components", () => {
 
   it("preserves saved songs, votes, and in-flight pending state when switching consumers under the shared provider", async () => {
     const inFlightVote = deferred<Response>();
+    let library!: ReturnType<typeof useRecommendationLibrary>;
 
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -864,6 +956,7 @@ describe("T2 RecommendationLibrary context and components", () => {
     });
 
     function DemoScreen() {
+      library = useRecommendationLibrary();
       return (
         <div data-screen="demo">
           <RecommendationActions recommendation={makeRecommendation(songA, "res-a")} requestId="req-a" />
@@ -886,6 +979,9 @@ describe("T2 RecommendationLibrary context and components", () => {
         <DemoScreen />
       </RecommendationLibraryProvider>,
     );
+    fetchMock.mockResolvedValueOnce(jsonResponse({ votes: { [songA.id]: null } }));
+    await library.refreshVotes([songA.id], new AbortController().signal);
+    await reactTestRuntime.flush();
 
     // Save songA and start an in-flight vote in DemoScreen.
     clickButton(findButtons(findActionGroup(reactTestRuntime.getTree(), songA)!, "Guardar")[0]);

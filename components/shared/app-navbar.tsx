@@ -9,6 +9,7 @@ import motion from "./navigation-motion.module.css";
 
 const NAV_LINKS = [
   { href: "/explorar", label: "Explorar" },
+  { href: "/catalogo", label: "Catálogo" },
   { href: "/favoritos", label: "Favoritos" },
   { href: "/playlists", label: "Playlists" },
   { href: "/perfil", label: "Perfil" },

@@ -374,10 +374,16 @@ describe("T5 GraphExplorer cumulative and batch-detail views", () => {
     writeSongs(fixtures.originals);
     const recommendationPosts: unknown[] = [];
     const actionCalls: { url: string; body: Record<string, unknown> }[] = [];
+    const hydratedVotes = new Set<string>();
 
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/me/saved-recommendations") return Promise.resolve(jsonResponse({ songs: [] }));
+      if (url === "/api/me/recommendation-feedback") {
+        const { recordingIds } = JSON.parse(String(init?.body)) as { recordingIds: string[] };
+        recordingIds.forEach((id) => hydratedVotes.add(id));
+        return Promise.resolve(jsonResponse({ votes: Object.fromEntries(recordingIds.map((id) => [id, null])) }));
+      }
       if (url === "/api/recommendations") {
         recommendationPosts.push(JSON.parse(String(init?.body)));
         return Promise.resolve(
@@ -422,6 +428,8 @@ describe("T5 GraphExplorer cumulative and batch-detail views", () => {
     // Save & Like rec2 -> must use Batch 1's requestId and rec2's resultId.
     clickButton(button("Guardar", graphActionsSection()));
     await reactTestRuntime.flush();
+    expect(hydratedVotes.has(fixtures.recommendations.rec2.id)).toBe(true);
+    expect(button("Me gusta", graphActionsSection()).props.disabled).toBe(false);
     clickButton(button("Me gusta", graphActionsSection()));
     await reactTestRuntime.flush();
     expect(actionCalls.slice(0, 2)).toEqual([

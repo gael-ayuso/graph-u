@@ -1,16 +1,32 @@
 import "server-only";
 
-import { Pool, type PoolConfig } from "pg";
+import type {
+  CatalogAlbumDetail,
+  CatalogAlbumSummary,
+  CatalogArtistDetail,
+  CatalogArtistSummary,
+  CatalogRecordingDetail,
+  CatalogRecordingSummary,
+  CatalogSearchEntityType,
+  CatalogSearchItem,
+  CatalogSearchResponse,
+} from "@/lib/catalog-types";
+import {
+  backendFetch,
+  getBackendBaseUrl,
+  MusicBrainzError,
+} from "@/lib/musicbrainz";
 import { buildCoverProxyUrl } from "@/lib/music-library/cover-url";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
-const CONNECT_TIMEOUT_MS = 2500;
-const STATEMENT_TIMEOUT_MS = 8000;
+const MAX_OFFSET = 200;
+const CATALOG_TIMEOUT_MS = 12_000;
 
 export type CatalogErrorCode =
   | "INVALID_MBID"
+  | "INVALID_QUERY"
   | "NOT_FOUND"
   | "CATALOG_UNAVAILABLE"
   | "CATALOG_TIMEOUT";
@@ -53,15 +69,6 @@ export interface CoverTarget {
   releaseGroupMbid: string | null;
 }
 
-type CatalogPoolState = {
-  pool: Pool;
-  dsn: string;
-};
-
-const globalForCatalog = globalThis as unknown as {
-  musicBrainzCatalogPool?: CatalogPoolState;
-};
-
 export function isValidMbid(value: string): boolean {
   return typeof value === "string" && UUID_REGEX.test(value.trim());
 }
@@ -78,169 +85,7 @@ export function normalizeMbid(value: string): string {
 }
 
 export function isCatalogConfigured(): boolean {
-  return Boolean(process.env.MUSICBRAINZ_DATABASE_URL?.trim());
-}
-
-function getCatalogPool(): Pool {
-  const dsn = process.env.MUSICBRAINZ_DATABASE_URL?.trim();
-  if (!dsn) {
-    throw new CatalogError(
-      "El catálogo musical local no está configurado.",
-      503,
-      "CATALOG_UNAVAILABLE"
-    );
-  }
-
-  const cached = globalForCatalog.musicBrainzCatalogPool;
-  if (cached && cached.dsn === dsn) {
-    return cached.pool;
-  }
-
-  if (cached) {
-    void cached.pool.end().catch(() => undefined);
-  }
-
-  const config: PoolConfig = {
-    connectionString: dsn,
-    max: 5,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
-    options: `-c statement_timeout=${STATEMENT_TIMEOUT_MS}`,
-  };
-
-  const pool = new Pool(config);
-  pool.on("error", () => {
-    // Evitar unhandled pool error events; las consultas individuales devuelven 503.
-  });
-
-  globalForCatalog.musicBrainzCatalogPool = { pool, dsn };
-  return pool;
-}
-
-function resetCatalogPool() {
-  const cached = globalForCatalog.musicBrainzCatalogPool;
-  if (cached) {
-    globalForCatalog.musicBrainzCatalogPool = undefined;
-    void cached.pool.end().catch(() => undefined);
-  }
-}
-
-function mapPgCatalogError(error: unknown): CatalogError {
-  if (error instanceof CatalogError) {
-    return error;
-  }
-
-  const code =
-    typeof error === "object" && error !== null && "code" in error
-      ? String((error as { code?: unknown }).code ?? "")
-      : "";
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
-
-  if (
-    code === "57014" ||
-    message.includes("statement timeout") ||
-    message.includes("query read timeout") ||
-    message.includes("timeout expired")
-  ) {
-    return new CatalogError(
-      "La consulta al catálogo musical tardó demasiado. Intenta de nuevo.",
-      503,
-      "CATALOG_TIMEOUT"
-    );
-  }
-
-  resetCatalogPool();
-  return new CatalogError(
-    "El catálogo musical no está disponible temporalmente.",
-    503,
-    "CATALOG_UNAVAILABLE"
-  );
-}
-
-async function queryCatalog<T>(sql: string, params: unknown[]): Promise<T[]> {
-  const pool = getCatalogPool();
-  try {
-    const result = await pool.query(sql, params);
-    return result.rows as T[];
-  } catch (error) {
-    throw mapPgCatalogError(error);
-  }
-}
-
-interface RecordingRow {
-  recording_mbid: string;
-  title: string;
-  artist_name: string;
-  artist_mbid: string | null;
-  duration_ms: number | null;
-  comment: string | null;
-  cover_release_mbid?: string | null;
-  cover_release_group_mbid?: string | null;
-}
-
-interface ArtistRow {
-  artist_mbid: string;
-  name: string;
-  sort_name: string | null;
-  comment: string | null;
-  cover_release_mbid?: string | null;
-  cover_release_group_mbid?: string | null;
-}
-
-function mapRecordingRow(row: RecordingRow): CatalogRecording {
-  const recordingMbid = row.recording_mbid.toLowerCase();
-  const coverReleaseMbid = row.cover_release_mbid
-    ? row.cover_release_mbid.toLowerCase()
-    : null;
-  const coverReleaseGroupMbid = row.cover_release_group_mbid
-    ? row.cover_release_group_mbid.toLowerCase()
-    : null;
-
-  return {
-    recordingMbid,
-    title: row.title,
-    artistName: row.artist_name,
-    artistMbid: row.artist_mbid ? row.artist_mbid.toLowerCase() : null,
-    durationMs: typeof row.duration_ms === "number" ? row.duration_ms : null,
-    comment: row.comment || null,
-    coverReleaseMbid,
-    coverReleaseGroupMbid,
-    coverUrl: coverReleaseMbid
-      ? buildCoverProxyUrl({
-          type: "recording",
-          mbid: recordingMbid,
-          releaseMbid: coverReleaseMbid,
-          releaseGroupMbid: coverReleaseGroupMbid,
-        })
-      : null,
-  };
-}
-
-function mapArtistRow(row: ArtistRow): CatalogArtist {
-  const artistMbid = row.artist_mbid.toLowerCase();
-  const coverReleaseMbid = row.cover_release_mbid
-    ? row.cover_release_mbid.toLowerCase()
-    : null;
-  const coverReleaseGroupMbid = row.cover_release_group_mbid
-    ? row.cover_release_group_mbid.toLowerCase()
-    : null;
-
-  return {
-    artistMbid,
-    name: row.name,
-    sortName: row.sort_name || null,
-    comment: row.comment || null,
-    coverReleaseMbid,
-    coverReleaseGroupMbid,
-    coverUrl: coverReleaseMbid
-      ? buildCoverProxyUrl({
-          type: "artist",
-          mbid: artistMbid,
-          releaseMbid: coverReleaseMbid,
-          releaseGroupMbid: coverReleaseGroupMbid,
-        })
-      : null,
-  };
+  return Boolean(getBackendBaseUrl());
 }
 
 function clampLimit(limit?: number): number {
@@ -250,129 +95,377 @@ function clampLimit(limit?: number): number {
   return Math.max(1, Math.min(MAX_LIMIT, Math.trunc(limit)));
 }
 
+function clampOffset(offset?: number): number {
+  if (typeof offset !== "number" || !Number.isFinite(offset)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(MAX_OFFSET, Math.trunc(offset)));
+}
+
+function mapBackendCatalogError(error: unknown): CatalogError {
+  if (error instanceof CatalogError) {
+    return error;
+  }
+  if (error instanceof MusicBrainzError) {
+    if (error.status === 400) {
+      const code: CatalogErrorCode =
+        error.code === "INVALID_MBID" ? "INVALID_MBID" : "INVALID_QUERY";
+      return new CatalogError(error.message, 400, code);
+    }
+    if (error.status === 404 || error.code === "NOT_FOUND") {
+      return new CatalogError(error.message, 404, "NOT_FOUND");
+    }
+    if (error.code === "CATALOG_TIMEOUT") {
+      return new CatalogError(
+        "La consulta al catálogo musical tardó demasiado. Intenta de nuevo.",
+        503,
+        "CATALOG_TIMEOUT"
+      );
+    }
+    return new CatalogError(
+      "El catálogo musical no está disponible temporalmente.",
+      503,
+      "CATALOG_UNAVAILABLE"
+    );
+  }
+  return new CatalogError(
+    "El catálogo musical no está disponible temporalmente.",
+    503,
+    "CATALOG_UNAVAILABLE"
+  );
+}
+
+async function fetchCatalogBackend<T>(path: string): Promise<T> {
+  if (!isCatalogConfigured()) {
+    throw new CatalogError(
+      "El catálogo musical no está configurado.",
+      503,
+      "CATALOG_UNAVAILABLE"
+    );
+  }
+  try {
+    return await backendFetch<T>(path, undefined, CATALOG_TIMEOUT_MS);
+  } catch (error) {
+    throw mapBackendCatalogError(error);
+  }
+}
+
+function normalizeOptionalMbid(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.toLowerCase() : null;
+}
+
+function enrichRecordingSummary(
+  item: Omit<CatalogRecordingSummary, "coverUrl">
+): CatalogRecordingSummary {
+  const recordingMbid = item.recordingMbid.toLowerCase();
+  const coverReleaseMbid = normalizeOptionalMbid(item.coverReleaseMbid);
+  const coverReleaseGroupMbid = normalizeOptionalMbid(item.coverReleaseGroupMbid);
+  return {
+    ...item,
+    entityType: "recording",
+    recordingMbid,
+    artistMbid: normalizeOptionalMbid(item.artistMbid),
+    releaseMbid: normalizeOptionalMbid(item.releaseMbid),
+    releaseGroupMbid: normalizeOptionalMbid(item.releaseGroupMbid),
+    coverReleaseMbid,
+    coverReleaseGroupMbid,
+    coverUrl:
+      coverReleaseMbid || coverReleaseGroupMbid
+        ? buildCoverProxyUrl({
+            type: "recording",
+            mbid: recordingMbid,
+            releaseMbid: coverReleaseMbid,
+            releaseGroupMbid: coverReleaseGroupMbid,
+          })
+        : null,
+  };
+}
+
+function enrichArtistSummary(
+  item: Omit<CatalogArtistSummary, "coverUrl">
+): CatalogArtistSummary {
+  const artistMbid = item.artistMbid.toLowerCase();
+  const coverReleaseMbid = normalizeOptionalMbid(item.coverReleaseMbid);
+  const coverReleaseGroupMbid = normalizeOptionalMbid(item.coverReleaseGroupMbid);
+  return {
+    ...item,
+    entityType: "artist",
+    artistMbid,
+    coverReleaseMbid,
+    coverReleaseGroupMbid,
+    coverUrl:
+      coverReleaseMbid || coverReleaseGroupMbid
+        ? buildCoverProxyUrl({
+            type: "artist",
+            mbid: artistMbid,
+            releaseMbid: coverReleaseMbid,
+            releaseGroupMbid: coverReleaseGroupMbid,
+          })
+        : null,
+  };
+}
+
+function enrichAlbumSummary(
+  item: Omit<CatalogAlbumSummary, "coverUrl">
+): CatalogAlbumSummary {
+  const releaseGroupMbid = item.releaseGroupMbid.toLowerCase();
+  const coverReleaseMbid = normalizeOptionalMbid(item.coverReleaseMbid);
+  const coverReleaseGroupMbid =
+    normalizeOptionalMbid(item.coverReleaseGroupMbid) ?? releaseGroupMbid;
+  return {
+    ...item,
+    entityType: "release-group",
+    releaseGroupMbid,
+    artistMbid: normalizeOptionalMbid(item.artistMbid),
+    representativeReleaseMbid: normalizeOptionalMbid(item.representativeReleaseMbid),
+    coverReleaseMbid,
+    coverReleaseGroupMbid,
+    coverUrl: buildCoverProxyUrl({
+      type: "release-group",
+      mbid: releaseGroupMbid,
+      releaseMbid: coverReleaseMbid,
+      releaseGroupMbid: coverReleaseGroupMbid,
+    }),
+  };
+}
+
+function toLegacyCatalogRecording(
+  item: Pick<
+    CatalogRecordingSummary,
+    | "recordingMbid"
+    | "title"
+    | "artistName"
+    | "artistMbid"
+    | "durationMs"
+    | "comment"
+    | "coverReleaseMbid"
+    | "coverReleaseGroupMbid"
+    | "coverUrl"
+  >
+): CatalogRecording {
+  return {
+    recordingMbid: item.recordingMbid,
+    title: item.title,
+    artistName: item.artistName,
+    artistMbid: item.artistMbid,
+    durationMs: typeof item.durationMs === "number" ? item.durationMs : null,
+    comment: item.comment || null,
+    coverReleaseMbid: item.coverReleaseMbid,
+    coverReleaseGroupMbid: item.coverReleaseGroupMbid,
+    coverUrl: item.coverUrl,
+  };
+}
+
+function toLegacyCatalogArtist(
+  item: Pick<
+    CatalogArtistSummary,
+    | "artistMbid"
+    | "name"
+    | "sortName"
+    | "comment"
+    | "coverReleaseMbid"
+    | "coverReleaseGroupMbid"
+    | "coverUrl"
+  >
+): CatalogArtist {
+  return {
+    artistMbid: item.artistMbid,
+    name: item.name,
+    sortName: item.sortName || null,
+    comment: item.comment || null,
+    coverReleaseMbid: item.coverReleaseMbid,
+    coverReleaseGroupMbid: item.coverReleaseGroupMbid,
+    coverUrl: item.coverUrl,
+  };
+}
+
+export async function searchCatalog<T extends CatalogSearchItem = CatalogSearchItem>(options: {
+  type: CatalogSearchEntityType;
+  q?: string;
+  artist?: string;
+  limit?: number;
+  offset?: number;
+  officialOnly?: boolean;
+}): Promise<CatalogSearchResponse<T>> {
+  const cleanQ = typeof options.q === "string" ? options.q.trim() : "";
+  const cleanArtist = typeof options.artist === "string" ? options.artist.trim() : "";
+  const safeLimit = clampLimit(options.limit);
+  const safeOffset = clampOffset(options.offset);
+
+  const params = new URLSearchParams({
+    type: options.type,
+    q: cleanQ,
+    limit: String(safeLimit),
+    offset: String(safeOffset),
+  });
+  if (cleanArtist) {
+    params.set("artist", cleanArtist);
+  }
+  if (options.officialOnly) {
+    params.set("officialOnly", "true");
+  }
+
+  const raw = await fetchCatalogBackend<CatalogSearchResponse<CatalogSearchItem>>(
+    `/api/catalog/search?${params.toString()}`
+  );
+
+  const items = raw.items.map((item) => {
+    if (options.type === "artist") {
+      return enrichArtistSummary(item as CatalogArtistSummary);
+    }
+    if (options.type === "album") {
+      return enrichAlbumSummary(item as CatalogAlbumSummary);
+    }
+    return enrichRecordingSummary(item as CatalogRecordingSummary);
+  }) as T[];
+
+  const rawNext = raw.pagination.nextOffset;
+  const canAdvance =
+    Boolean(raw.pagination.hasMore) &&
+    items.length > 0 &&
+    typeof rawNext === "number" &&
+    Number.isSafeInteger(rawNext) &&
+    rawNext > raw.pagination.offset &&
+    rawNext <= MAX_OFFSET;
+
+  return {
+    ...raw,
+    pagination: {
+      ...raw.pagination,
+      count: items.length,
+      hasMore: canAdvance,
+      nextOffset: canAdvance ? rawNext : null,
+    },
+    items,
+  };
+}
+
+export async function getCatalogRecordingSummary(
+  recordingMbid: string
+): Promise<CatalogRecordingSummary> {
+  const mbid = normalizeMbid(recordingMbid);
+  const raw = await fetchCatalogBackend<Omit<CatalogRecordingSummary, "coverUrl">>(
+    `/api/catalog/recordings/${mbid}/summary`
+  );
+  return enrichRecordingSummary(raw);
+}
+
+export async function getCatalogArtistSummary(
+  artistMbid: string
+): Promise<CatalogArtistSummary> {
+  const mbid = normalizeMbid(artistMbid);
+  const raw = await fetchCatalogBackend<Omit<CatalogArtistSummary, "coverUrl">>(
+    `/api/catalog/artists/${mbid}/summary`
+  );
+  return enrichArtistSummary(raw);
+}
+
+export async function getCatalogRecordingDetail(
+  recordingMbid: string
+): Promise<CatalogRecordingDetail> {
+  const mbid = normalizeMbid(recordingMbid);
+  const raw = await fetchCatalogBackend<Omit<CatalogRecordingDetail, "coverUrl">>(
+    `/api/catalog/recordings/${mbid}`
+  );
+  const canonicalMbid = raw.recordingMbid.toLowerCase();
+  const coverReleaseMbid = normalizeOptionalMbid(raw.coverReleaseMbid);
+  const coverReleaseGroupMbid = normalizeOptionalMbid(raw.coverReleaseGroupMbid);
+  return {
+    ...raw,
+    entityType: "recording",
+    recordingMbid: canonicalMbid,
+    artistMbid: normalizeOptionalMbid(raw.artistMbid),
+    coverReleaseMbid,
+    coverReleaseGroupMbid,
+    coverUrl:
+      coverReleaseMbid || coverReleaseGroupMbid
+        ? buildCoverProxyUrl({
+            type: "recording",
+            mbid: canonicalMbid,
+            releaseMbid: coverReleaseMbid,
+            releaseGroupMbid: coverReleaseGroupMbid,
+          })
+        : null,
+  };
+}
+
+export async function getCatalogArtistDetail(
+  artistMbid: string
+): Promise<CatalogArtistDetail> {
+  const mbid = normalizeMbid(artistMbid);
+  const raw = await fetchCatalogBackend<Omit<CatalogArtistDetail, "coverUrl">>(
+    `/api/catalog/artists/${mbid}`
+  );
+  const canonicalMbid = raw.artistMbid.toLowerCase();
+  const coverReleaseMbid = normalizeOptionalMbid(raw.coverReleaseMbid);
+  const coverReleaseGroupMbid = normalizeOptionalMbid(raw.coverReleaseGroupMbid);
+  return {
+    ...raw,
+    entityType: "artist",
+    artistMbid: canonicalMbid,
+    albums: (raw.albums ?? []).map((album) => enrichAlbumSummary(album)),
+    topRecordings: (raw.topRecordings ?? []).map((rec) =>
+      enrichRecordingSummary(rec)
+    ),
+    coverReleaseMbid,
+    coverReleaseGroupMbid,
+    coverUrl:
+      coverReleaseMbid || coverReleaseGroupMbid
+        ? buildCoverProxyUrl({
+            type: "artist",
+            mbid: canonicalMbid,
+            releaseMbid: coverReleaseMbid,
+            releaseGroupMbid: coverReleaseGroupMbid,
+          })
+        : null,
+  };
+}
+
+export async function getCatalogAlbumDetail(
+  releaseGroupMbid: string
+): Promise<CatalogAlbumDetail> {
+  const mbid = normalizeMbid(releaseGroupMbid);
+  const raw = await fetchCatalogBackend<Omit<CatalogAlbumDetail, "coverUrl">>(
+    `/api/catalog/albums/${mbid}`
+  );
+  const canonicalMbid = raw.releaseGroupMbid.toLowerCase();
+  const coverReleaseMbid = normalizeOptionalMbid(raw.coverReleaseMbid);
+  const coverReleaseGroupMbid =
+    normalizeOptionalMbid(raw.coverReleaseGroupMbid) ?? canonicalMbid;
+  return {
+    ...raw,
+    entityType: "release-group",
+    releaseGroupMbid: canonicalMbid,
+    artistMbid: normalizeOptionalMbid(raw.artistMbid),
+    coverReleaseMbid,
+    coverReleaseGroupMbid,
+    coverUrl: buildCoverProxyUrl({
+      type: "release-group",
+      mbid: canonicalMbid,
+      releaseMbid: coverReleaseMbid,
+      releaseGroupMbid: coverReleaseGroupMbid,
+    }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// API compatible con favoritos, playlists y proxy de portadas (consolidada en FastAPI)
+// ---------------------------------------------------------------------------
+
 export async function resolveRecordingByMbid(
   recordingMbid: string
 ): Promise<CatalogRecording> {
-  const mbid = normalizeMbid(recordingMbid);
-
-  const sql = `
-    WITH rec AS (
-      SELECT id, gid, name, artist_credit, length, NULLIF(comment, '') AS comment
-      FROM musicbrainz.recording
-      WHERE gid = $1::uuid
-      UNION ALL
-      SELECT r.id, r.gid, r.name, r.artist_credit, r.length, NULLIF(r.comment, '') AS comment
-      FROM musicbrainz.recording_gid_redirect red
-      JOIN musicbrainz.recording r ON r.id = red.new_id
-      WHERE red.gid = $1::uuid
-        AND NOT EXISTS (SELECT 1 FROM musicbrainz.recording WHERE gid = $1::uuid)
-      LIMIT 1
-    )
-    SELECT
-      rec.gid::text AS recording_mbid,
-      rec.name AS title,
-      ac.name AS artist_name,
-      pa.gid::text AS artist_mbid,
-      rec.length AS duration_ms,
-      rec.comment,
-      cov.release_mbid::text AS cover_release_mbid,
-      cov.rg_mbid::text AS cover_release_group_mbid
-    FROM rec
-    JOIN musicbrainz.artist_credit ac ON ac.id = rec.artist_credit
-    LEFT JOIN LATERAL (
-      SELECT a.gid
-      FROM musicbrainz.artist_credit_name acn
-      JOIN musicbrainz.artist a ON a.id = acn.artist
-      WHERE acn.artist_credit = rec.artist_credit
-      ORDER BY acn.position ASC
-      LIMIT 1
-    ) pa ON true
-    LEFT JOIN LATERAL (
-      WITH rel_cand AS (
-        SELECT rel.id, rel.gid, rel.status, rg.gid AS rg_gid, rg.type
-        FROM musicbrainz.track tr
-        JOIN musicbrainz.medium m ON m.id = tr.medium
-        JOIN musicbrainz.release rel ON rel.id = m.release
-        JOIN musicbrainz.release_group rg ON rg.id = rel.release_group
-        WHERE tr.recording = rec.id
-        LIMIT 60
-      )
-      SELECT rc.gid AS release_mbid, rc.rg_gid AS rg_mbid
-      FROM rel_cand rc
-      JOIN cover_art_archive.cover_art ca ON ca.release = rc.id
-      JOIN cover_art_archive.cover_art_type cat ON cat.id = ca.id AND cat.type_id = 1
-      ORDER BY (rc.status = 1) DESC, (rc.type = 1) DESC, (rc.type IN (1, 2, 3)) DESC, ca.ordering ASC, rc.id ASC
-      LIMIT 1
-    ) cov ON true
-  `;
-
-  const rows = await queryCatalog<RecordingRow>(sql, [mbid]);
-  if (rows.length === 0) {
-    throw new CatalogError(
-      "La canción indicada no existe en el catálogo musical.",
-      404,
-      "NOT_FOUND"
-    );
-  }
-  return mapRecordingRow(rows[0]);
+  const summary = await getCatalogRecordingSummary(recordingMbid);
+  return toLegacyCatalogRecording(summary);
 }
 
 export async function resolveArtistByMbid(
   artistMbid: string
 ): Promise<CatalogArtist> {
-  const mbid = normalizeMbid(artistMbid);
-
-  const sql = `
-    WITH art AS (
-      SELECT id, gid, name, NULLIF(sort_name, '') AS sort_name, NULLIF(comment, '') AS comment
-      FROM musicbrainz.artist
-      WHERE gid = $1::uuid
-      UNION ALL
-      SELECT a.id, a.gid, a.name, NULLIF(a.sort_name, '') AS sort_name, NULLIF(a.comment, '') AS comment
-      FROM musicbrainz.artist_gid_redirect red
-      JOIN musicbrainz.artist a ON a.id = red.new_id
-      WHERE red.gid = $1::uuid
-        AND NOT EXISTS (SELECT 1 FROM musicbrainz.artist WHERE gid = $1::uuid)
-      LIMIT 1
-    )
-    SELECT
-      art.gid::text AS artist_mbid,
-      art.name,
-      art.sort_name,
-      art.comment,
-      cov.release_mbid::text AS cover_release_mbid,
-      cov.rg_mbid::text AS cover_release_group_mbid
-    FROM art
-    LEFT JOIN LATERAL (
-      WITH rg_cand AS (
-        SELECT rg.id, rg.gid, rg.type, rg.comment
-        FROM musicbrainz.artist_credit_name acn
-        JOIN musicbrainz.artist_credit ac ON ac.id = acn.artist_credit
-        JOIN musicbrainz.release_group rg ON rg.artist_credit = ac.id
-        WHERE acn.artist = art.id
-          AND ac.artist_count = 1
-          AND rg.type IN (1, 2, 3)
-        LIMIT 60
-      )
-      SELECT rel.gid AS release_mbid, rg_cand.gid AS rg_mbid
-      FROM rg_cand
-      JOIN musicbrainz.release rel ON rel.release_group = rg_cand.id
-      JOIN cover_art_archive.cover_art ca ON ca.release = rel.id
-      JOIN cover_art_archive.cover_art_type cat ON cat.id = ca.id AND cat.type_id = 1
-      ORDER BY (rg_cand.type = 1) DESC, (rel.status = 1) DESC, (rg_cand.comment NOT ILIKE '%live%') DESC, ca.ordering ASC, rel.id ASC
-      LIMIT 1
-    ) cov ON true
-  `;
-
-  const rows = await queryCatalog<ArtistRow>(sql, [mbid]);
-  if (rows.length === 0) {
-    throw new CatalogError(
-      "El artista indicado no existe en el catálogo musical.",
-      404,
-      "NOT_FOUND"
-    );
-  }
-  return mapArtistRow(rows[0]);
+  const summary = await getCatalogArtistSummary(artistMbid);
+  return toLegacyCatalogArtist(summary);
 }
 
 export async function searchCatalogRecordings(
@@ -385,99 +478,14 @@ export async function searchCatalogRecordings(
   if (!cleanTitle && !cleanArtist) {
     return [];
   }
-
-  const safeLimit = clampLimit(limit);
-  const clauses: string[] = [];
-  const params: unknown[] = [];
-
-  if (cleanTitle) {
-    params.push(cleanTitle);
-    clauses.push(
-      `musicbrainz.mb_simple_tsvector(r.name::text) @@ plainto_tsquery('musicbrainz.mb_simple', musicbrainz.mb_lower($${params.length}))`
-    );
-  }
-  if (cleanArtist) {
-    params.push(cleanArtist);
-    clauses.push(
-      `musicbrainz.mb_simple_tsvector(ac.name::text) @@ plainto_tsquery('musicbrainz.mb_simple', musicbrainz.mb_lower($${params.length}))`
-    );
-  }
-
-  const orderParts: string[] = [];
-  if (cleanTitle) {
-    params.push(cleanTitle);
-    orderParts.push(`(lower(title) = lower($${params.length})) DESC`);
-  }
-  if (cleanArtist) {
-    params.push(cleanArtist);
-    orderParts.push(`(lower(artist_name) = lower($${params.length})) DESC`);
-  }
-  orderParts.push("(comment IS NULL) DESC", "video ASC", "id ASC");
-
-  params.push(safeLimit);
-  const limitParam = `$${params.length}`;
-
-  const sql = `
-    WITH matches AS (
-      SELECT
-        r.id,
-        r.gid,
-        r.name AS title,
-        r.artist_credit,
-        ac.name AS artist_name,
-        r.length AS duration_ms,
-        NULLIF(r.comment, '') AS comment,
-        r.video
-      FROM musicbrainz.recording r
-      JOIN musicbrainz.artist_credit ac ON ac.id = r.artist_credit
-      WHERE ${clauses.join(" AND ")}
-      LIMIT 300
-    ),
-    ranked AS (
-      SELECT id, gid, title, artist_credit, artist_name, duration_ms, comment
-      FROM matches
-      ORDER BY ${orderParts.join(", ")}
-      LIMIT ${limitParam}
-    )
-    SELECT
-      rk.gid::text AS recording_mbid,
-      rk.title,
-      rk.artist_name,
-      pa.gid::text AS artist_mbid,
-      rk.duration_ms,
-      rk.comment,
-      cov.release_mbid::text AS cover_release_mbid,
-      cov.rg_mbid::text AS cover_release_group_mbid
-    FROM ranked rk
-    LEFT JOIN LATERAL (
-      SELECT a.gid
-      FROM musicbrainz.artist_credit_name acn
-      JOIN musicbrainz.artist a ON a.id = acn.artist
-      WHERE acn.artist_credit = rk.artist_credit
-      ORDER BY acn.position ASC
-      LIMIT 1
-    ) pa ON true
-    LEFT JOIN LATERAL (
-      WITH rel_cand AS (
-        SELECT rel.id, rel.gid, rel.status, rg.gid AS rg_gid, rg.type
-        FROM musicbrainz.track tr
-        JOIN musicbrainz.medium m ON m.id = tr.medium
-        JOIN musicbrainz.release rel ON rel.id = m.release
-        JOIN musicbrainz.release_group rg ON rg.id = rel.release_group
-        WHERE tr.recording = rk.id
-        LIMIT 40
-      )
-      SELECT rc.gid AS release_mbid, rc.rg_gid AS rg_mbid
-      FROM rel_cand rc
-      JOIN cover_art_archive.cover_art ca ON ca.release = rc.id
-      JOIN cover_art_archive.cover_art_type cat ON cat.id = ca.id AND cat.type_id = 1
-      ORDER BY (rc.status = 1) DESC, (rc.type = 1) DESC, (rc.type IN (1, 2, 3)) DESC, ca.ordering ASC, rc.id ASC
-      LIMIT 1
-    ) cov ON true
-  `;
-
-  const rows = await queryCatalog<RecordingRow>(sql, params);
-  return rows.map(mapRecordingRow);
+  const response = await searchCatalog<CatalogRecordingSummary>({
+    type: "recording",
+    q: cleanTitle,
+    artist: cleanArtist,
+    limit: clampLimit(limit),
+    offset: 0,
+  });
+  return response.items.map(toLegacyCatalogRecording);
 }
 
 export async function searchCatalogArtists(
@@ -488,195 +496,45 @@ export async function searchCatalogArtists(
   if (!cleanQuery) {
     return [];
   }
+  const response = await searchCatalog<CatalogArtistSummary>({
+    type: "artist",
+    q: cleanQuery,
+    limit: clampLimit(limit),
+    offset: 0,
+  });
+  return response.items.map(toLegacyCatalogArtist);
+}
 
-  const safeLimit = clampLimit(limit);
-  const sql = `
-    WITH matches AS (
-      SELECT
-        a.id,
-        a.gid,
-        a.name,
-        NULLIF(a.sort_name, '') AS sort_name,
-        NULLIF(a.comment, '') AS comment
-      FROM musicbrainz.artist a
-      WHERE musicbrainz.mb_simple_tsvector(a.name::text) @@ plainto_tsquery('musicbrainz.mb_simple', musicbrainz.mb_lower($1))
-      LIMIT 300
-    ),
-    ranked AS (
-      SELECT id, gid, name, sort_name, comment
-      FROM matches
-      ORDER BY (lower(name) = lower($1)) DESC, (comment IS NULL) DESC, id ASC
-      LIMIT $2
-    )
-    SELECT
-      rk.gid::text AS artist_mbid,
-      rk.name,
-      rk.sort_name,
-      rk.comment,
-      cov.release_mbid::text AS cover_release_mbid,
-      cov.rg_mbid::text AS cover_release_group_mbid
-    FROM ranked rk
-    LEFT JOIN LATERAL (
-      WITH rg_cand AS (
-        SELECT rg.id, rg.gid, rg.type, rg.comment
-        FROM musicbrainz.artist_credit_name acn
-        JOIN musicbrainz.artist_credit ac ON ac.id = acn.artist_credit
-        JOIN musicbrainz.release_group rg ON rg.artist_credit = ac.id
-        WHERE acn.artist = rk.id
-          AND ac.artist_count = 1
-          AND rg.type IN (1, 2, 3)
-        LIMIT 40
-      )
-      SELECT rel.gid AS release_mbid, rg_cand.gid AS rg_mbid
-      FROM rg_cand
-      JOIN musicbrainz.release rel ON rel.release_group = rg_cand.id
-      JOIN cover_art_archive.cover_art ca ON ca.release = rel.id
-      JOIN cover_art_archive.cover_art_type cat ON cat.id = ca.id AND cat.type_id = 1
-      ORDER BY (rg_cand.type = 1) DESC, (rel.status = 1) DESC, (rg_cand.comment NOT ILIKE '%live%') DESC, ca.ordering ASC, rel.id ASC
-      LIMIT 1
-    ) cov ON true
-  `;
-
-  const rows = await queryCatalog<ArtistRow>(sql, [cleanQuery, safeLimit]);
-  return rows.map(mapArtistRow);
+async function fetchCoverTarget(
+  entityType: "recording" | "artist" | "release-group",
+  mbid: string
+): Promise<CoverTarget> {
+  const canonical = normalizeMbid(mbid);
+  const raw = await fetchCatalogBackend<CoverTarget>(
+    `/api/catalog/covers/${entityType}/${canonical}`
+  );
+  return {
+    releaseMbid: normalizeOptionalMbid(raw.releaseMbid),
+    releaseGroupMbid:
+      normalizeOptionalMbid(raw.releaseGroupMbid) ??
+      (entityType === "release-group" ? canonical : null),
+  };
 }
 
 export async function resolveRecordingCoverTarget(
   recordingMbid: string
 ): Promise<CoverTarget> {
-  const mbid = normalizeMbid(recordingMbid);
-  const rows = await queryCatalog<{
-    release_mbid: string | null;
-    rg_mbid: string | null;
-  }>(
-    `
-      WITH rec AS (
-        SELECT id
-        FROM musicbrainz.recording
-        WHERE gid = $1::uuid
-        UNION ALL
-        SELECT r.id
-        FROM musicbrainz.recording_gid_redirect red
-        JOIN musicbrainz.recording r ON r.id = red.new_id
-        WHERE red.gid = $1::uuid
-          AND NOT EXISTS (SELECT 1 FROM musicbrainz.recording WHERE gid = $1::uuid)
-        LIMIT 1
-      ),
-      rel_cand AS (
-        SELECT rel.id, rel.gid, rel.status, rg.gid AS rg_gid, rg.type
-        FROM rec
-        JOIN musicbrainz.track tr ON tr.recording = rec.id
-        JOIN musicbrainz.medium m ON m.id = tr.medium
-        JOIN musicbrainz.release rel ON rel.id = m.release
-        JOIN musicbrainz.release_group rg ON rg.id = rel.release_group
-        LIMIT 60
-      )
-      SELECT rc.gid::text AS release_mbid, rc.rg_gid::text AS rg_mbid
-      FROM rel_cand rc
-      JOIN cover_art_archive.cover_art ca ON ca.release = rc.id
-      JOIN cover_art_archive.cover_art_type cat ON cat.id = ca.id AND cat.type_id = 1
-      ORDER BY (rc.status = 1) DESC, (rc.type = 1) DESC, (rc.type IN (1, 2, 3)) DESC, ca.ordering ASC, rc.id ASC
-      LIMIT 1
-    `,
-    [mbid]
-  );
-
-  if (rows.length === 0) {
-    return { releaseMbid: null, releaseGroupMbid: null };
-  }
-  return {
-    releaseMbid: rows[0].release_mbid?.toLowerCase() ?? null,
-    releaseGroupMbid: rows[0].rg_mbid?.toLowerCase() ?? null,
-  };
+  return fetchCoverTarget("recording", recordingMbid);
 }
 
 export async function resolveArtistCoverTarget(
   artistMbid: string
 ): Promise<CoverTarget> {
-  const mbid = normalizeMbid(artistMbid);
-  const rows = await queryCatalog<{
-    release_mbid: string | null;
-    rg_mbid: string | null;
-  }>(
-    `
-      WITH art AS (
-        SELECT id
-        FROM musicbrainz.artist
-        WHERE gid = $1::uuid
-        UNION ALL
-        SELECT a.id
-        FROM musicbrainz.artist_gid_redirect red
-        JOIN musicbrainz.artist a ON a.id = red.new_id
-        WHERE red.gid = $1::uuid
-          AND NOT EXISTS (SELECT 1 FROM musicbrainz.artist WHERE gid = $1::uuid)
-        LIMIT 1
-      ),
-      rg_cand AS (
-        SELECT rg.id, rg.gid, rg.type, rg.comment, ac.artist_count
-        FROM art
-        JOIN musicbrainz.artist_credit_name acn ON acn.artist = art.id
-        JOIN musicbrainz.artist_credit ac ON ac.id = acn.artist_credit
-        JOIN musicbrainz.release_group rg ON rg.artist_credit = ac.id
-        WHERE rg.type IN (1, 2, 3)
-        LIMIT 80
-      )
-      SELECT rel.gid::text AS release_mbid, rg_cand.gid::text AS rg_mbid
-      FROM rg_cand
-      JOIN musicbrainz.release rel ON rel.release_group = rg_cand.id
-      JOIN cover_art_archive.cover_art ca ON ca.release = rel.id
-      JOIN cover_art_archive.cover_art_type cat ON cat.id = ca.id AND cat.type_id = 1
-      ORDER BY (rg_cand.artist_count = 1) DESC, (rg_cand.type = 1) DESC, (rel.status = 1) DESC, (rg_cand.comment NOT ILIKE '%live%') DESC, ca.ordering ASC, rel.id ASC
-      LIMIT 1
-    `,
-    [mbid]
-  );
-
-  if (rows.length === 0) {
-    return { releaseMbid: null, releaseGroupMbid: null };
-  }
-  return {
-    releaseMbid: rows[0].release_mbid?.toLowerCase() ?? null,
-    releaseGroupMbid: rows[0].rg_mbid?.toLowerCase() ?? null,
-  };
+  return fetchCoverTarget("artist", artistMbid);
 }
 
 export async function resolveReleaseGroupCoverTarget(
   releaseGroupMbid: string
 ): Promise<CoverTarget> {
-  const mbid = normalizeMbid(releaseGroupMbid);
-  const rows = await queryCatalog<{
-    release_mbid: string | null;
-    rg_mbid: string | null;
-  }>(
-    `
-      WITH rg AS (
-        SELECT id, gid
-        FROM musicbrainz.release_group
-        WHERE gid = $1::uuid
-        UNION ALL
-        SELECT rg2.id, rg2.gid
-        FROM musicbrainz.release_group_gid_redirect red
-        JOIN musicbrainz.release_group rg2 ON rg2.id = red.new_id
-        WHERE red.gid = $1::uuid
-          AND NOT EXISTS (SELECT 1 FROM musicbrainz.release_group WHERE gid = $1::uuid)
-        LIMIT 1
-      )
-      SELECT rel.gid::text AS release_mbid, rg.gid::text AS rg_mbid
-      FROM rg
-      JOIN musicbrainz.release rel ON rel.release_group = rg.id
-      JOIN cover_art_archive.cover_art ca ON ca.release = rel.id
-      JOIN cover_art_archive.cover_art_type cat ON cat.id = ca.id AND cat.type_id = 1
-      ORDER BY (rel.status = 1) DESC, ca.ordering ASC, rel.id ASC
-      LIMIT 1
-    `,
-    [mbid]
-  );
-
-  if (rows.length === 0) {
-    return { releaseMbid: null, releaseGroupMbid: mbid };
-  }
-  return {
-    releaseMbid: rows[0].release_mbid?.toLowerCase() ?? null,
-    releaseGroupMbid: rows[0].rg_mbid?.toLowerCase() ?? mbid,
-  };
+  return fetchCoverTarget("release-group", releaseGroupMbid);
 }

@@ -31,6 +31,12 @@ export async function POST(request: Request) {
           : "";
 
     const result = await addFavoriteTrack(user.id, rawMbid);
+    if (!result) {
+      return Response.json(
+        { error: "No autorizado." },
+        { status: 401, headers: PRIVATE_NO_STORE }
+      );
+    }
     return Response.json(result, {
       status: result.created ? 201 : 200,
       headers: PRIVATE_NO_STORE,

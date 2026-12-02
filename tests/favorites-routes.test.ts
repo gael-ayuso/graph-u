@@ -20,6 +20,8 @@ const {
   getCurrentUserProfile: vi.fn(),
   getDb: vi.fn(),
   db: {
+    $transaction: vi.fn(),
+    $queryRaw: vi.fn(),
     userFavoriteRecording: {
       findMany: vi.fn(),
       findUnique: vi.fn(),
@@ -87,6 +89,8 @@ describe("favorites API routes", () => {
   beforeEach(() => {
     getCurrentUserProfile.mockResolvedValue(ownerUser);
     getDb.mockReturnValue(db);
+    db.$transaction.mockImplementation(async (callback: (tx: typeof db) => Promise<unknown>) => callback(db));
+    db.$queryRaw.mockResolvedValue([{ id: ownerUser.id }]);
 
     db.userFavoriteRecording.findMany.mockResolvedValue([]);
     db.userFavoriteRecording.findUnique.mockResolvedValue(null);
@@ -122,13 +126,13 @@ describe("favorites API routes", () => {
       expect(getDb).not.toHaveBeenCalled();
     });
 
-    it("resolves metadata offline-first in 4 steps and keeps returning 200 even if MusicBrainz returns 503", async () => {
+    it("uses stored metadata, user recommendations, and placeholders without catalog lookups", async () => {
       const created1 = new Date("2025-05-04T00:00:00.000Z");
       const created2 = new Date("2025-05-03T00:00:00.000Z");
       const created3 = new Date("2025-05-02T00:00:00.000Z");
       const created4 = new Date("2025-05-01T00:00:00.000Z");
 
-      // 1) cached columns, 2) RecommendationResult.explanation.song, 3) catalog lookup, 4) safe fallback on 503
+      // Stored columns and user recommendations take precedence over placeholders.
       db.userFavoriteRecording.findMany.mockResolvedValueOnce([
         {
           id: "fav-t1",
@@ -195,32 +199,6 @@ describe("favorites API routes", () => {
         },
       ]);
 
-      resolveRecordingByMbid.mockImplementation(async (mbid: string) => {
-        if (mbid === TRACK_MBID_3) {
-          return {
-            recordingMbid: TRACK_MBID_3,
-            title: "All I Need",
-            artistName: "Radiohead",
-            artistMbid: ARTIST_MBID,
-            durationMs: 228000,
-            comment: null,
-          };
-        }
-        throw new CatalogError("Catalog down", 503, "CATALOG_UNAVAILABLE");
-      });
-
-      resolveArtistByMbid.mockImplementation(async (mbid: string) => {
-        if (mbid === ARTIST_MBID_2) {
-          return {
-            artistMbid: ARTIST_MBID_2,
-            name: "Massive Attack",
-            sortName: "Massive Attack",
-            comment: null,
-          };
-        }
-        throw new CatalogError("Catalog timeout", 503, "CATALOG_TIMEOUT");
-      });
-
       const response = await getFavorites();
 
       expect(response.status).toBe(200);
@@ -244,12 +222,8 @@ describe("favorites API routes", () => {
         select: { recordingId: true, explanation: true },
       });
 
-      // Step 1 & 2 resolved items should NOT trigger catalog lookups
-      expect(resolveRecordingByMbid).toHaveBeenCalledTimes(2);
-      expect(resolveRecordingByMbid).not.toHaveBeenCalledWith(TRACK_MBID);
-      expect(resolveRecordingByMbid).not.toHaveBeenCalledWith(TRACK_MBID_2);
-      expect(resolveArtistByMbid).toHaveBeenCalledTimes(2);
-      expect(resolveArtistByMbid).not.toHaveBeenCalledWith(ARTIST_MBID);
+      expect(resolveRecordingByMbid).not.toHaveBeenCalled();
+      expect(resolveArtistByMbid).not.toHaveBeenCalled();
 
       expect(await response.json()).toEqual({
         tracks: [
@@ -274,8 +248,8 @@ describe("favorites API routes", () => {
           {
             id: "fav-t3",
             recordingMbid: TRACK_MBID_3,
-            title: "All I Need",
-            artistName: "Radiohead",
+            title: "Canción 33333333",
+            artistName: "Artista no disponible",
             coverReleaseMbid: null,
             coverUrl: `/api/music/cover?type=recording&mbid=${TRACK_MBID_3}`,
             createdAt: created3.toISOString(),
@@ -302,7 +276,7 @@ describe("favorites API routes", () => {
           {
             id: "fav-a2",
             artistMbid: ARTIST_MBID_2,
-            name: "Massive Attack",
+            name: "Artista 88888888",
             coverReleaseMbid: null,
             coverUrl: `/api/music/cover?type=artist&mbid=${ARTIST_MBID_2}`,
             createdAt: created2.toISOString(),
@@ -316,6 +290,45 @@ describe("favorites API routes", () => {
             createdAt: created3.toISOString(),
           },
         ],
+      });
+    });
+
+    it("returns legacy favorites without waiting for an unresponsive configured catalog", async () => {
+      const created = new Date("2025-05-04T00:00:00.000Z");
+      db.userFavoriteRecording.findMany.mockResolvedValueOnce([
+        { id: "legacy-track", userId: ownerUser.id, recordingId: TRACK_MBID, title: null, artistName: null, createdAt: created },
+      ]);
+      db.userFavoriteArtist.findMany.mockResolvedValueOnce([
+        { id: "legacy-artist", userId: ownerUser.id, artistId: ARTIST_MBID, name: null, createdAt: created },
+      ]);
+      isCatalogConfigured.mockReturnValue(true);
+      resolveRecordingByMbid.mockImplementation(() => new Promise(() => {}));
+      resolveArtistByMbid.mockImplementation(() => new Promise(() => {}));
+
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const response = await Promise.race([
+        getFavorites(),
+        new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), 500); }),
+      ]).finally(() => clearTimeout(timeout));
+
+      expect(response).not.toBeNull();
+      expect(response?.status).toBe(200);
+      expect(resolveRecordingByMbid).not.toHaveBeenCalled();
+      expect(resolveArtistByMbid).not.toHaveBeenCalled();
+      expect(db.userFavoriteRecording.findMany).toHaveBeenCalledWith({
+        where: { userId: ownerUser.id },
+        orderBy: [{ createdAt: "desc" }, { recordingId: "asc" }],
+      });
+      expect(db.userFavoriteArtist.findMany).toHaveBeenCalledWith({
+        where: { userId: ownerUser.id },
+        orderBy: [{ createdAt: "desc" }, { artistId: "asc" }],
+      });
+      expect(db.recommendationResult.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: { recordingId: { in: [TRACK_MBID] }, request: { userId: ownerUser.id } },
+      }));
+      expect(await response?.json()).toMatchObject({
+        tracks: [{ recordingMbid: TRACK_MBID, title: "Canción 11111111", artistName: "Artista no disponible" }],
+        artists: [{ artistMbid: ARTIST_MBID, name: "Artista 99999999" }],
       });
     });
 
@@ -673,63 +686,28 @@ describe("favorites API routes", () => {
       });
     });
 
-    it("handles concurrent P2002 unique constraint error by updating and returning 200 idempotently", async () => {
-      const now = new Date("2025-05-05T12:00:00.000Z");
-      const expectedCoverUrl = `/api/music/cover?type=recording&mbid=${TRACK_MBID}`;
+    it("returns 401 without writing when the user was deleted during catalog resolution", async () => {
       resolveRecordingByMbid.mockResolvedValueOnce({
         recordingMbid: TRACK_MBID,
         title: "Reckoner",
         artistName: "Radiohead",
-        artistMbid: ARTIST_MBID,
-        durationMs: 290000,
-        comment: null,
       });
-      db.userFavoriteRecording.findUnique.mockResolvedValueOnce(null);
-      db.userFavoriteRecording.upsert.mockRejectedValueOnce(
-        Object.assign(new Error("Unique constraint failed"), { code: "P2002" }),
-      );
-      db.userFavoriteRecording.update.mockResolvedValueOnce({
-        id: "fav-1",
-        userId: ownerUser.id,
-        recordingId: TRACK_MBID,
-        title: "Reckoner",
-        artistName: "Radiohead",
-        coverReleaseMbid: null,
-        coverUrl: expectedCoverUrl,
-        createdAt: now,
-      });
+      db.$queryRaw.mockResolvedValueOnce([]);
 
       const response = await postFavoriteTrack(
-        jsonRequest("http://localhost/api/favorites/tracks", "POST", {
-          recordingMbid: TRACK_MBID,
-        }),
+        jsonRequest("http://localhost/api/favorites/tracks", "POST", { recordingMbid: TRACK_MBID }),
       );
 
-      expect(response.status).toBe(200);
-      expect(db.userFavoriteRecording.update).toHaveBeenCalledWith({
-        where: {
-          userId_recordingId: { userId: ownerUser.id, recordingId: TRACK_MBID },
-        },
-        data: {
-          title: "Reckoner",
-          artistName: "Radiohead",
-          coverReleaseMbid: null,
-          coverUrl: expectedCoverUrl,
-        },
-      });
-      expect(await response.json()).toEqual({
-        track: {
-          id: "fav-1",
-          recordingMbid: TRACK_MBID,
-          title: "Reckoner",
-          artistName: "Radiohead",
-          coverReleaseMbid: null,
-          coverUrl: expectedCoverUrl,
-          createdAt: now.toISOString(),
-        },
-        created: false,
-        alreadyExists: true,
-      });
+      expect(response.status).toBe(401);
+      expect(db.$transaction).toHaveBeenCalledOnce();
+      expect(db.$queryRaw).toHaveBeenCalledOnce();
+      const [sql, userId] = db.$queryRaw.mock.calls[0];
+      expect(sql.join("?")).toMatch(/deletedAt[\s\S]*IS NULL[\s\S]*FOR UPDATE/i);
+      expect(userId).toBe(ownerUser.id);
+      expect(resolveRecordingByMbid.mock.invocationCallOrder[0]).toBeLessThan(db.$queryRaw.mock.invocationCallOrder[0]);
+      expect(db.userFavoriteRecording.findUnique).not.toHaveBeenCalled();
+      expect(db.userFavoriteRecording.upsert).not.toHaveBeenCalled();
+      expect(db.userFavoriteRecording.update).not.toHaveBeenCalled();
     });
 
     it("rethrows NEXT_REDIRECT signals", async () => {
@@ -889,7 +867,7 @@ describe("favorites API routes", () => {
       expect(db.userFavoriteArtist.upsert).not.toHaveBeenCalled();
     });
 
-    it("returns 201 on creation, 200 idempotently when already saved, and handles P2002 race", async () => {
+    it("returns 201 on creation and 200 idempotently when already saved", async () => {
       const now = new Date("2025-05-05T12:00:00.000Z");
       const expectedCoverUrl = `/api/music/cover?type=artist&mbid=${ARTIST_MBID}`;
       resolveArtistByMbid.mockResolvedValue({
@@ -955,40 +933,25 @@ describe("favorites API routes", () => {
         alreadyExists: true,
       });
 
-      // 3) P2002 concurrency -> 200
-      db.userFavoriteArtist.findUnique.mockResolvedValueOnce(null);
-      db.userFavoriteArtist.upsert.mockRejectedValueOnce(
-        Object.assign(new Error("Unique constraint failed"), { code: "P2002" }),
+    });
+    it("returns 401 without writing when the user was deleted during catalog resolution", async () => {
+      resolveArtistByMbid.mockResolvedValueOnce({ artistMbid: ARTIST_MBID, name: "Radiohead" });
+      db.$queryRaw.mockResolvedValueOnce([]);
+
+      const response = await postFavoriteArtist(
+        jsonRequest("http://localhost/api/favorites/artists", "POST", { artistMbid: ARTIST_MBID }),
       );
-      db.userFavoriteArtist.update.mockResolvedValueOnce({
-        id: "fav-a1",
-        userId: ownerUser.id,
-        artistId: ARTIST_MBID,
-        name: "Radiohead",
-        coverReleaseMbid: null,
-        coverUrl: expectedCoverUrl,
-        createdAt: now,
-      });
-      const raceRes = await postFavoriteArtist(
-        jsonRequest("http://localhost/api/favorites/artists", "POST", {
-          artistMbid: ARTIST_MBID,
-        }),
-      );
-      expect(raceRes.status).toBe(200);
-      expect(db.userFavoriteArtist.update).toHaveBeenCalledWith({
-        where: {
-          userId_artistId: { userId: ownerUser.id, artistId: ARTIST_MBID },
-        },
-        data: {
-          name: "Radiohead",
-          coverReleaseMbid: null,
-          coverUrl: expectedCoverUrl,
-        },
-      });
-      expect(await raceRes.json()).toMatchObject({
-        created: false,
-        alreadyExists: true,
-      });
+
+      expect(response.status).toBe(401);
+      expect(db.$transaction).toHaveBeenCalledOnce();
+      expect(db.$queryRaw).toHaveBeenCalledOnce();
+      const [sql, userId] = db.$queryRaw.mock.calls[0];
+      expect(sql.join("?")).toMatch(/deletedAt[\s\S]*IS NULL[\s\S]*FOR UPDATE/i);
+      expect(userId).toBe(ownerUser.id);
+      expect(resolveArtistByMbid.mock.invocationCallOrder[0]).toBeLessThan(db.$queryRaw.mock.invocationCallOrder[0]);
+      expect(db.userFavoriteArtist.findUnique).not.toHaveBeenCalled();
+      expect(db.userFavoriteArtist.upsert).not.toHaveBeenCalled();
+      expect(db.userFavoriteArtist.update).not.toHaveBeenCalled();
     });
 
     it("rethrows NEXT_REDIRECT signals", async () => {

@@ -1,9 +1,9 @@
 import "server-only";
 
 import { getDb } from "@/lib/db";
+import { lockActiveUser } from "@/lib/users/active-user-lock";
 import {
   CatalogError,
-  isCatalogConfigured,
   normalizeMbid,
   resolveArtistByMbid,
   resolveRecordingByMbid,
@@ -35,15 +35,6 @@ export interface FavoritesListDto {
 }
 
 const COVER_NOT_FOUND_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-
-function isUniqueConstraintError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "P2002"
-  );
-}
 
 interface ParsedExplanationSong {
   title?: string;
@@ -89,8 +80,6 @@ function resolveCachedOrProxyCover(options: {
   mbid: string;
   storedCoverUrl?: string | null;
   storedReleaseMbid?: string | null;
-  catalogReleaseMbid?: string | null;
-  catalogCoverUrl?: string | null;
   explanation?: ParsedExplanationSong | null;
   cacheHint?: CoverCacheHint;
 }): { coverReleaseMbid: string | null; coverUrl: string | null } {
@@ -99,24 +88,18 @@ function resolveCachedOrProxyCover(options: {
     mbid,
     storedCoverUrl,
     storedReleaseMbid,
-    catalogReleaseMbid,
-    catalogCoverUrl,
     explanation,
     cacheHint,
   } = options;
 
   const releaseMbid =
     storedReleaseMbid ??
-    catalogReleaseMbid ??
     explanation?.releaseMbid ??
     cacheHint?.releaseMbid ??
     null;
 
   if (typeof storedCoverUrl === "string" && storedCoverUrl.trim()) {
     return { coverReleaseMbid: releaseMbid, coverUrl: storedCoverUrl };
-  }
-  if (typeof catalogCoverUrl === "string" && catalogCoverUrl.trim()) {
-    return { coverReleaseMbid: releaseMbid, coverUrl: catalogCoverUrl };
   }
   if (explanation?.coverUrl) {
     return { coverReleaseMbid: releaseMbid, coverUrl: explanation.coverUrl };
@@ -191,69 +174,8 @@ export async function listUserFavorites(userId: string): Promise<FavoritesListDt
     }
   }
 
-  const catalogReady = isCatalogConfigured();
-  const stillMissingRecIds = recordingRows
-    .filter((row) => {
-      const exp = explanationByRecId.get(row.recordingId.toLowerCase());
-      const hasTitle = Boolean(row.title?.trim() || exp?.title);
-      const hasArtist = Boolean(row.artistName?.trim() || exp?.artist);
-      return !hasTitle || !hasArtist;
-    })
-    .map((row) => row.recordingId)
-    .slice(0, 20);
-
-  const catalogTracks = new Map<
-    string,
-    {
-      title: string;
-      artistName: string;
-      coverReleaseMbid: string | null;
-      coverUrl: string | null;
-    }
-  >();
-  if (catalogReady && stillMissingRecIds.length > 0) {
-    await Promise.all(
-      stillMissingRecIds.map(async (mbid) => {
-        try {
-          const resolved = await resolveRecordingByMbid(mbid);
-          catalogTracks.set(mbid.toLowerCase(), {
-            title: resolved.title,
-            artistName: resolved.artistName,
-            coverReleaseMbid: resolved.coverReleaseMbid,
-            coverUrl: resolved.coverUrl,
-          });
-        } catch {
-          // Resiliencia offline: nunca fallar listado si MusicBrainz está caído.
-        }
-      })
-    );
-  }
-
-  const missingArtistIds = artistRows
-    .filter((row) => !row.name?.trim())
-    .map((row) => row.artistId)
-    .slice(0, 20);
-
-  const catalogArtists = new Map<
-    string,
-    { name: string; coverReleaseMbid: string | null; coverUrl: string | null }
-  >();
-  if (catalogReady && missingArtistIds.length > 0) {
-    await Promise.all(
-      missingArtistIds.map(async (mbid) => {
-        try {
-          const resolved = await resolveArtistByMbid(mbid);
-          catalogArtists.set(mbid.toLowerCase(), {
-            name: resolved.name,
-            coverReleaseMbid: resolved.coverReleaseMbid,
-            coverUrl: resolved.coverUrl,
-          });
-        } catch {
-          // Resiliencia offline: nunca fallar listado si MusicBrainz está caído.
-        }
-      })
-    );
-  }
+  // Legacy rows may lack metadata. Resolve them from local data or fall back
+  // to their identifiers so catalog outages never delay the library.
 
   const uncachedRecIds = recordingRows
     .filter((row) => !row.coverUrl)
@@ -294,14 +216,11 @@ export async function listUserFavorites(userId: string): Promise<FavoritesListDt
   const tracks: FavoriteTrackDto[] = recordingRows.map((row) => {
     const key = row.recordingId.toLowerCase();
     const exp = explanationByRecId.get(key);
-    const cat = catalogTracks.get(key);
     const cover = resolveCachedOrProxyCover({
       entityType: "recording",
       mbid: key,
       storedCoverUrl: row.coverUrl,
       storedReleaseMbid: row.coverReleaseMbid,
-      catalogReleaseMbid: cat?.coverReleaseMbid,
-      catalogCoverUrl: cat?.coverUrl,
       explanation: exp,
       cacheHint: coverCacheMap.get(`recording:${key}`),
     });
@@ -312,12 +231,10 @@ export async function listUserFavorites(userId: string): Promise<FavoritesListDt
       title:
         row.title?.trim() ||
         exp?.title ||
-        cat?.title ||
         `Canción ${key.slice(0, 8)}`,
       artistName:
         row.artistName?.trim() ||
         exp?.artist ||
-        cat?.artistName ||
         "Artista no disponible",
       coverReleaseMbid: cover.coverReleaseMbid,
       coverUrl: cover.coverUrl,
@@ -327,21 +244,18 @@ export async function listUserFavorites(userId: string): Promise<FavoritesListDt
 
   const artists: FavoriteArtistDto[] = artistRows.map((row) => {
     const key = row.artistId.toLowerCase();
-    const cat = catalogArtists.get(key);
     const cover = resolveCachedOrProxyCover({
       entityType: "artist",
       mbid: key,
       storedCoverUrl: row.coverUrl,
       storedReleaseMbid: row.coverReleaseMbid,
-      catalogReleaseMbid: cat?.coverReleaseMbid,
-      catalogCoverUrl: cat?.coverUrl,
       cacheHint: coverCacheMap.get(`artist:${key}`),
     });
 
     return {
       id: row.id,
       artistMbid: key,
-      name: row.name?.trim() || cat?.name || `Artista ${key.slice(0, 8)}`,
+      name: row.name?.trim() || `Artista ${key.slice(0, 8)}`,
       coverReleaseMbid: cover.coverReleaseMbid,
       coverUrl: cover.coverUrl,
       createdAt: row.createdAt.toISOString(),
@@ -366,16 +280,16 @@ export async function addFavoriteTrack(userId: string, rawRecordingMbid: string)
       releaseGroupMbid: resolved.coverReleaseGroupMbid ?? null,
     });
 
-  const existing = await db.userFavoriteRecording.findUnique({
-    where: {
-      userId_recordingId: { userId, recordingId: resolved.recordingMbid },
-    },
-  });
+  return db.$transaction(async (tx) => {
+    if (!(await lockActiveUser(tx, userId))) return null;
 
-  let row;
-  let created = !existing;
-  try {
-    row = await db.userFavoriteRecording.upsert({
+    const existing = await tx.userFavoriteRecording.findUnique({
+      where: {
+        userId_recordingId: { userId, recordingId: resolved.recordingMbid },
+      },
+    });
+
+    const row = await tx.userFavoriteRecording.upsert({
       where: {
         userId_recordingId: { userId, recordingId: resolved.recordingMbid },
       },
@@ -394,39 +308,23 @@ export async function addFavoriteTrack(userId: string, rawRecordingMbid: string)
         coverUrl,
       },
     });
-  } catch (error) {
-    if (!isUniqueConstraintError(error)) {
-      throw error;
-    }
-    created = false;
-    row = await db.userFavoriteRecording.update({
-      where: {
-        userId_recordingId: { userId, recordingId: resolved.recordingMbid },
-      },
-      data: {
-        title: resolved.title,
-        artistName: resolved.artistName,
-        coverReleaseMbid,
-        coverUrl,
-      },
-    });
-  }
 
-  const track: FavoriteTrackDto = {
-    id: row.id,
-    recordingMbid: row.recordingId.toLowerCase(),
-    title: row.title ?? resolved.title,
-    artistName: row.artistName ?? resolved.artistName,
-    coverReleaseMbid: row.coverReleaseMbid ?? coverReleaseMbid,
-    coverUrl: row.coverUrl ?? coverUrl,
-    createdAt: row.createdAt.toISOString(),
-  };
+    const track: FavoriteTrackDto = {
+      id: row.id,
+      recordingMbid: row.recordingId.toLowerCase(),
+      title: row.title ?? resolved.title,
+      artistName: row.artistName ?? resolved.artistName,
+      coverReleaseMbid: row.coverReleaseMbid ?? coverReleaseMbid,
+      coverUrl: row.coverUrl ?? coverUrl,
+      createdAt: row.createdAt.toISOString(),
+    };
 
-  return {
-    track,
-    created,
-    alreadyExists: !created,
-  };
+    return {
+      track,
+      created: !existing,
+      alreadyExists: Boolean(existing),
+    };
+  });
 }
 
 export async function removeFavoriteTrack(userId: string, rawRecordingMbid: string) {
@@ -463,16 +361,16 @@ export async function addFavoriteArtist(userId: string, rawArtistMbid: string) {
       releaseGroupMbid: resolved.coverReleaseGroupMbid ?? null,
     });
 
-  const existing = await db.userFavoriteArtist.findUnique({
-    where: {
-      userId_artistId: { userId, artistId: resolved.artistMbid },
-    },
-  });
+  return db.$transaction(async (tx) => {
+    if (!(await lockActiveUser(tx, userId))) return null;
 
-  let row;
-  let created = !existing;
-  try {
-    row = await db.userFavoriteArtist.upsert({
+    const existing = await tx.userFavoriteArtist.findUnique({
+      where: {
+        userId_artistId: { userId, artistId: resolved.artistMbid },
+      },
+    });
+
+    const row = await tx.userFavoriteArtist.upsert({
       where: {
         userId_artistId: { userId, artistId: resolved.artistMbid },
       },
@@ -489,37 +387,22 @@ export async function addFavoriteArtist(userId: string, rawArtistMbid: string) {
         coverUrl,
       },
     });
-  } catch (error) {
-    if (!isUniqueConstraintError(error)) {
-      throw error;
-    }
-    created = false;
-    row = await db.userFavoriteArtist.update({
-      where: {
-        userId_artistId: { userId, artistId: resolved.artistMbid },
-      },
-      data: {
-        name: resolved.name,
-        coverReleaseMbid,
-        coverUrl,
-      },
-    });
-  }
 
-  const artist: FavoriteArtistDto = {
-    id: row.id,
-    artistMbid: row.artistId.toLowerCase(),
-    name: row.name ?? resolved.name,
-    coverReleaseMbid: row.coverReleaseMbid ?? coverReleaseMbid,
-    coverUrl: row.coverUrl ?? coverUrl,
-    createdAt: row.createdAt.toISOString(),
-  };
+    const artist: FavoriteArtistDto = {
+      id: row.id,
+      artistMbid: row.artistId.toLowerCase(),
+      name: row.name ?? resolved.name,
+      coverReleaseMbid: row.coverReleaseMbid ?? coverReleaseMbid,
+      coverUrl: row.coverUrl ?? coverUrl,
+      createdAt: row.createdAt.toISOString(),
+    };
 
-  return {
-    artist,
-    created,
-    alreadyExists: !created,
-  };
+    return {
+      artist,
+      created: !existing,
+      alreadyExists: Boolean(existing),
+    };
+  });
 }
 
 export async function removeFavoriteArtist(userId: string, rawArtistMbid: string) {

@@ -80,7 +80,13 @@ def field_score(query: str, candidate: str) -> float:
     return previous[-1] / len(wanted) / (1 + 0.01 * (len(available) - len(wanted)))
 
 
-def rank_candidates(songs: list[dict], title: str, artist: str) -> list[dict]:
+def rank_candidates(
+    songs: list[dict],
+    title: str,
+    artist: str,
+    *,
+    limit: int | None = RESULT_LIMIT,
+) -> list[dict]:
     ranked = []
     for song in songs:
         scores = [field_score(query, song[key]) for query, key in ((title, "title"), (artist, "artist")) if query]
@@ -91,7 +97,8 @@ def rank_candidates(songs: list[dict], title: str, artist: str) -> list[dict]:
     unique = {}
     for _, _, song in ranked:
         unique.setdefault(song["id"], song)
-    return list(unique.values())[:RESULT_LIMIT]
+    values = list(unique.values())
+    return values if limit is None else values[:limit]
 
 
 def fuzzy_query(title: str, artist: str) -> str:

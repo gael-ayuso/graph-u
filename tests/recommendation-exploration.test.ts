@@ -389,7 +389,7 @@ describe("T3 explorationReducer and ExplorationCoordinator", () => {
     expect(state.originals[0].title).toBe("Original Title");
   });
 
-  it("preserves useful exploration on empty/error replacement, while empty/failed starts without batches capture new originals", async () => {
+  it("commits only starts with results and preserves useful exploration on empty/error replacement", async () => {
     const { transport, calls } = createDeferredExplorationTransport();
     const coordinator = new ExplorationCoordinator("guest", transport);
     const seedsA = makeSongs(1, 1, 1);
@@ -397,18 +397,18 @@ describe("T3 explorationReducer and ExplorationCoordinator", () => {
     const seedsC = makeSongs(1, 3, 1);
     const seedsD = makeSongs(1, 4, 1);
 
-    // 1) Initial failed start captures seedsA and exploration id, batches = []
+    // 1) An initial failure retains the attempted seeds for retry without creating an exploration.
     const p1 = coordinator.start(seedsA);
     calls[0].reject(new Error("Fallo inicial"));
     await expect(p1).resolves.toBe(false);
     let state = coordinator.getSnapshot();
-    const id1 = state.id;
-    expect(id1).toBeTruthy();
+    expect(state.id).toBeNull();
     expect(state.batches).toHaveLength(0);
-    expect(state.originals.map((s) => s.id)).toEqual([seedsA[0].id]);
+    expect(state.originals).toEqual([]);
+    expect(state.lastAttempt?.request.seeds).toEqual(seedsA);
     expect(state.lastAttempt?.error).toBe("Fallo inicial");
 
-    // 2) No useful batches yet -> new empty start captures seedsB as new originals & new id
+    // 2) An empty response also leaves the exploration uncommitted.
     const p2 = coordinator.start(seedsB);
     calls[1].resolve(
       buildExplorationResponse({
@@ -420,21 +420,21 @@ describe("T3 explorationReducer and ExplorationCoordinator", () => {
     );
     await expect(p2).resolves.toBe(true);
     state = coordinator.getSnapshot();
-    const id2 = state.id;
-    expect(id2).not.toBe(id1);
+    expect(state.id).toBeNull();
     expect(state.batches).toHaveLength(0);
-    expect(state.originals.map((s) => s.id)).toEqual([seedsB[0].id]);
-    expect(state.songsById[seedsB[0].id]?.artistId).toBe(makeUuid(2, 2));
+    expect(state.originals).toEqual([]);
+    expect(state.lastAttempt?.request.seeds).toEqual(seedsB);
     expect(state.songsById[seedsA[0].id]).toBeUndefined();
     expect(state.lastAttempt?.response?.recommendations).toEqual([]);
 
-    // 3) Still no batches -> new failed start captures seedsC as new originals
+    // 3) A second failure remains retryable without creating a batch.
     const p3 = coordinator.start(seedsC);
     calls[2].reject(new Error("Segundo fallo"));
     await expect(p3).resolves.toBe(false);
     state = coordinator.getSnapshot();
     expect(state.batches).toHaveLength(0);
-    expect(state.originals.map((s) => s.id)).toEqual([seedsC[0].id]);
+    expect(state.originals).toEqual([]);
+    expect(state.lastAttempt?.request.seeds).toEqual(seedsC);
     expect(state.lastAttempt?.error).toBe("Segundo fallo");
 
     // 4) Non-empty start with seedsC creates batch-1

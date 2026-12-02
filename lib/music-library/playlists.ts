@@ -1,11 +1,12 @@
 import "server-only";
 
 import { unstable_rethrow } from "next/navigation";
-import { notFound, pageResult, pagination, readApp, resourceId } from "@/lib/app-api";
+import { notFound, playlistPageResult, playlistPagination, readApp, resourceId } from "@/lib/app-api";
 import { getDb } from "@/lib/db";
 import { CatalogError, resolveRecordingByMbid } from "@/lib/music-library/catalog";
 import { buildCoverProxyUrl, isCoverUuid } from "@/lib/music-library/cover-url";
 import { getCurrentUserProfile } from "@/lib/users/current-user";
+import { lockActiveUser } from "@/lib/users/active-user-lock";
 
 const NO_STORE_HEADERS = { "Cache-Control": "private, no-store" } as const;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -15,6 +16,7 @@ export const MAX_PLAYLIST_DESCRIPTION_LENGTH = 1000;
 
 export type PlaylistErrorCode =
   | "INVALID_INPUT"
+  | "UNAUTHORIZED"
   | "NOT_FOUND"
   | "VERSION_CONFLICT"
   | "DUPLICATE_TRACK"
@@ -25,7 +27,7 @@ export type PlaylistErrorCode =
 export class PlaylistActionError extends Error {
   constructor(
     message: string,
-    public readonly status: 400 | 404 | 409 | 503,
+    public readonly status: 400 | 401 | 404 | 409 | 503,
     public readonly code: PlaylistErrorCode = "INVALID_INPUT"
   ) {
     super(message);
@@ -277,70 +279,73 @@ async function runAuthenticatedAction(action: (context: { db: DbClient; userId: 
 export function getPlaylistTracksHandler(request: Request, { params }: PlaylistContext) {
   return readApp(request, async ({ db, userId, searchParams }) => {
     const playlistId = resourceId((await params).playlistId);
-    const page = pagination(searchParams);
-    const owner = await db.playlist.findFirst({ where: { id: playlistId, userId }, select: { id: true } });
-    if (!owner) notFound();
+    const page = playlistPagination(searchParams);
+    return db.$transaction(async (tx) => {
+      const owner = await tx.playlist.findFirst({ where: { id: playlistId, userId }, select: { id: true, version: true } });
+      if (!owner) notFound();
 
-    const rows = await db.playlistTrack.findMany({
-      where: { playlistId, playlist: { userId } },
-      orderBy: { position: "asc" },
-      take: page.take,
-      skip: page.skip,
-    });
-
-    const result = pageResult(rows, page);
-    const missingIds = [
-      ...new Set(
-        result.items
-          .filter((row) => row.title == null || row.artistName == null)
-          .map((row) => row.recordingId)
-      ),
-    ];
-
-    const fallbackMap = new Map<string, ReturnType<typeof extractSongFallback>>();
-    if (missingIds.length > 0) {
-      const recommendations = await db.recommendationResult.findMany({
-        where: {
-          recordingId: { in: missingIds },
-          request: { userId },
-        },
-        orderBy: { createdAt: "desc" },
-        distinct: ["recordingId"],
-        select: { recordingId: true, explanation: true },
+      const rows = await tx.playlistTrack.findMany({
+        where: { playlistId, playlist: { userId } },
+        orderBy: { position: "asc" },
+        take: page.take,
+        skip: page.skip,
       });
 
-      for (const rec of recommendations) {
-        const parsed = extractSongFallback(rec.explanation);
-        if (parsed) {
-          fallbackMap.set(rec.recordingId, parsed);
+      const result = playlistPageResult(rows, page);
+      const missingIds = [
+        ...new Set(
+          result.items
+            .filter((row) => row.title == null || row.artistName == null)
+            .map((row) => row.recordingId)
+        ),
+      ];
+
+      const fallbackMap = new Map<string, ReturnType<typeof extractSongFallback>>();
+      if (missingIds.length > 0) {
+        const recommendations = await tx.recommendationResult.findMany({
+          where: {
+            recordingId: { in: missingIds },
+            request: { userId },
+          },
+          orderBy: { createdAt: "desc" },
+          distinct: ["recordingId"],
+          select: { recordingId: true, explanation: true },
+        });
+
+        for (const rec of recommendations) {
+          const parsed = extractSongFallback(rec.explanation);
+          if (parsed) {
+            fallbackMap.set(rec.recordingId, parsed);
+          }
         }
       }
-    }
 
-    return {
-      ...result,
-      items: result.items.map((row) => {
-        const fallback = fallbackMap.get(row.recordingId) ?? null;
-        const releaseMbid = row.coverReleaseMbid ?? fallback?.releaseMbid ?? null;
-        const coverUrl =
-          row.coverUrl ??
-          fallback?.coverUrl ??
-          buildCoverProxyUrl({
-            type: "recording",
-            mbid: row.recordingId,
-            releaseMbid,
-            releaseGroupMbid: fallback?.releaseGroupMbid ?? null,
-          });
+      return {
+        ...result,
+        playlistVersion: owner.version,
+        items: result.items.map((row) => {
+          const fallback = fallbackMap.get(row.recordingId) ?? null;
+          const releaseMbid = row.coverReleaseMbid ?? fallback?.releaseMbid ?? null;
+          const coverUrl =
+            row.coverUrl ??
+            fallback?.coverUrl ??
+            buildCoverProxyUrl({
+              type: "recording",
+              mbid: row.recordingId,
+              releaseMbid,
+              releaseGroupMbid: fallback?.releaseGroupMbid ?? null,
+            });
 
-        return {
-          ...row,
-          title: row.title ?? fallback?.title ?? null,
-          artistName: row.artistName ?? fallback?.artistName ?? null,
-          coverReleaseMbid: releaseMbid,
-          coverUrl,
-        };
-      }),
-    };
+          return {
+            ...row,
+            title: row.title ?? fallback?.title ?? null,
+            artistName: row.artistName ?? fallback?.artistName ?? null,
+            coverReleaseMbid: releaseMbid,
+            coverUrl,
+          };
+        }),
+      };
+    }, { isolationLevel: "RepeatableRead" });
   });
 }
 
@@ -350,15 +355,14 @@ export async function createPlaylistHandler(request: Request) {
     const name = validatePlaylistName(body.name);
     const description = validatePlaylistDescription(body.description);
 
-    const created = await db.playlist.create({
-      data: {
-        userId,
-        name,
-        description,
-      },
-      include: {
-        _count: { select: { tracks: true } },
-      },
+    const created = await db.$transaction(async (tx) => {
+      if (!(await lockActiveUser(tx, userId))) {
+        throw new PlaylistActionError("No autorizado.", 401, "UNAUTHORIZED");
+      }
+      return tx.playlist.create({
+        data: { userId, name, description },
+        include: { _count: { select: { tracks: true } } },
+      });
     });
 
     return jsonResponse({ playlist: created }, 201);
@@ -446,6 +450,15 @@ export async function addPlaylistTrackHandler(request: Request, { params }: Play
     );
     const expectedVersion = parseExpectedVersion(body.expectedVersion);
 
+    const hasRequestId = "requestId" in body;
+    const hasResultId = "resultId" in body;
+    if (hasRequestId !== hasResultId) {
+      throw new PlaylistActionError("Debes enviar requestId y resultId juntos.", 400, "INVALID_INPUT");
+    }
+    const attribution = hasRequestId
+      ? { requestId: parseUuid(body.requestId, "identificador de solicitud"), resultId: parseUuid(body.resultId, "identificador de resultado") }
+      : null;
+
     const existingOwner = await db.playlist.findFirst({
       where: { id: playlistId, userId },
       select: { id: true, version: true },
@@ -473,6 +486,16 @@ export async function addPlaylistTrackHandler(request: Request, { params }: Play
       });
 
     const outcome = await db.$transaction(async (tx) => {
+      if (!(await lockActiveUser(tx, userId))) {
+        throw new PlaylistActionError("No autorizado.", 401, "UNAUTHORIZED");
+      }
+      if (attribution) {
+        const result = await tx.recommendationResult.findFirst({
+          where: { id: attribution.resultId, requestId: attribution.requestId, recordingId: recordingMbid, request: { userId } },
+          select: { id: true },
+        });
+        if (!result) throw new PlaylistActionError("Recurso no encontrado.", 404, "NOT_FOUND");
+      }
       const nextVersion = await bumpPlaylistVersionOrThrow(tx, playlistId, userId, expectedVersion);
 
       const duplicate = await tx.playlistTrack.findUnique({
@@ -507,6 +530,12 @@ export async function addPlaylistTrackHandler(request: Request, { params }: Play
           position: nextPosition,
         },
       });
+
+      if (attribution) {
+        await tx.recommendationEvent.create({
+          data: { userId, ...attribution, type: "SAVE", metadata: { source: "playlist", playlistId } },
+        });
+      }
 
       const trackCount = await tx.playlistTrack.count({
         where: { playlistId },
@@ -551,12 +580,13 @@ export async function removePlaylistTrackHandler(request: Request, { params }: P
           where: { playlistId },
           data: { position: { increment: shift } },
         });
-        for (let index = 0; index < remaining.length; index += 1) {
-          await tx.playlistTrack.update({
-            where: { id: remaining[index].id },
-            data: { position: index },
-          });
-        }
+        const orderedIds = remaining.map((row) => row.id);
+        await tx.$executeRaw`
+          UPDATE "app"."playlist_track" AS track
+          SET "position" = (ordered.ordinality - 1)::integer
+          FROM unnest(${orderedIds}::text[]) WITH ORDINALITY AS ordered(id, ordinality)
+          WHERE track."playlistId" = ${playlistId} AND track.id = ordered.id
+        `;
       }
 
       return {
@@ -608,12 +638,12 @@ export async function reorderPlaylistTracksHandler(request: Request, { params }:
         data: { position: { increment: shift } },
       });
 
-      for (let index = 0; index < orderedIds.length; index += 1) {
-        await tx.playlistTrack.update({
-          where: { id: orderedIds[index] },
-          data: { position: index },
-        });
-      }
+      await tx.$executeRaw`
+        UPDATE "app"."playlist_track" AS track
+        SET "position" = (ordered.ordinality - 1)::integer
+        FROM unnest(${orderedIds}::text[]) WITH ORDINALITY AS ordered(id, ordinality)
+        WHERE track."playlistId" = ${playlistId} AND track.id = ordered.id
+      `;
 
       return {
         ok: true,

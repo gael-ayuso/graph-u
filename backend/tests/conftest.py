@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import main
+from app import hybrid_engine, main
 from app import musicbrainz as mb
 
 _CACHED_MB_FNS = (
@@ -67,7 +67,7 @@ def isolate_external_sources(monkeypatch):
     stable_rng = Random(0)
     monkeypatch.setattr(stable_rng, "uniform", lambda _a, _b: 0.0)
     monkeypatch.setattr(stable_rng, "shuffle", lambda _items: None)
-    monkeypatch.setattr(main, "Random", lambda: stable_rng)
+    monkeypatch.setattr(hybrid_engine, "Random", lambda: stable_rng)
 
     def forbid(*_args, **_kwargs):
         raise AssertionError("No debe tocar red ni base de datos en las pruebas de integraci?n.")

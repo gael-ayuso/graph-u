@@ -157,7 +157,7 @@ Analizar interacciones, favoritos y rechazos. Definir un protocolo reproducible 
 
 Medir también latencia bajo volumen, hardware, carga y caché documentados. No confundir la validación integrada de las etapas 1 y 2 con la implementación de esta etapa completa.
 
-El [protocolo de evaluación](docs/EVALUACION_RECOMENDACIONES.md) documenta el análisis del historial y la comparación reproducible de estrategias y pesos.
+El [protocolo de evaluación](EVALUACION_RECOMENDACIONES.md) documenta el análisis del historial y la comparación reproducible de estrategias y pesos.
 
 ## 10. Contratos y fallos
 
@@ -191,15 +191,15 @@ Cada ticket enlazado contiene resultado esperado, alcance, exclusiones, dependen
 
 | Ticket | Etapa | Dependencias directas |
 |---|---|---|
-| [T01 — Modelo y migraciones](docs/plan-tecnico/tickets/T01.md) | 1 | Ninguna |
-| [T02 — Servicio musical y búsqueda](docs/plan-tecnico/tickets/T02.md) | 1 | Ninguna |
-| [T03 — Perfil, preferencias y favoritos](docs/plan-tecnico/tickets/T03.md) | 1 | T01, T02 |
-| [T04 — Playlists y reordenamiento](docs/plan-tecnico/tickets/T04.md) | 1 | T01, T02 |
-| [T05 — Cobertura y preparación TF-IDF](docs/plan-tecnico/tickets/T05.md) | 1 | T02 |
-| [T06 — Recomendaciones y feedback](docs/plan-tecnico/tickets/T06.md) | 1 | T01, T03, T04, T05 |
-| [T07 — Subgrafos y PageRank](docs/plan-tecnico/tickets/T07.md) | 2 | T02, T06 |
-| [T08 — Explorador visual](docs/plan-tecnico/tickets/T08.md) | 2 | T07 |
-| [T09 — Validación integrada](docs/plan-tecnico/tickets/T09.md) | 2 | T03, T04, T06, T08 |
+| [T01 — Modelo y migraciones](plan-tecnico/tickets/T01.md) | 1 | Ninguna |
+| [T02 — Servicio musical y búsqueda](plan-tecnico/tickets/T02.md) | 1 | Ninguna |
+| [T03 — Perfil, preferencias y favoritos](plan-tecnico/tickets/T03.md) | 1 | T01, T02 |
+| [T04 — Playlists y reordenamiento](plan-tecnico/tickets/T04.md) | 1 | T01, T02 |
+| [T05 — Cobertura y preparación TF-IDF](plan-tecnico/tickets/T05.md) | 1 | T02 |
+| [T06 — Recomendaciones y feedback](plan-tecnico/tickets/T06.md) | 1 | T01, T03, T04, T05 |
+| [T07 — Subgrafos y PageRank](plan-tecnico/tickets/T07.md) | 2 | T02, T06 |
+| [T08 — Explorador visual](plan-tecnico/tickets/T08.md) | 2 | T07 |
+| [T09 — Validación integrada](plan-tecnico/tickets/T09.md) | 2 | T03, T04, T06, T08 |
 
 Orden de trabajo: iniciar T01/T02; después T03/T04/T05 según sus dependencias; continuar T06, T07, T08 y T09. Esto describe dependencias, no autoriza por sí solo ejecutar ni delegar tickets.
 

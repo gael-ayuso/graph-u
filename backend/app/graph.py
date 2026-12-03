@@ -1,44 +1,68 @@
-"""Construcción del grafo explicativo de recomendaciones con NetworkX."""
+"""Construcción directa del grafo explicativo de recomendaciones."""
 
-import networkx as nx
+from __future__ import annotations
+
+from collections import Counter
 
 from .recommender import Tags
-from .recommender import build_graph as build_reason_graph
+
+SIGNAL_LABELS = {
+    "songs": "Canciones similares (Last.fm)",
+    "versions": "Otra grabación de una canción similar (Last.fm)",
+    "listeners": "Artistas similares (Last.fm)",
+    "collab": "Colaboraciones",
+    "graph": "Relaciones de MusicBrainz",
+    "listens": "Sesiones de escucha de ListenBrainz",
+}
 
 
-def _prune(g: nx.DiGraph) -> None:
-    """Elimina nodos tag/signal/artist/song que no estén en ningún camino semilla → canción.
+def build_graph(
+    seeds: list[tuple[dict, Tags]],
+    recommendations: list[dict],
+    seed_results: list[dict],
+) -> dict:
+    """Construye la topología por razón y calcula el grado de cada nodo en un solo paso."""
+    nodes: dict[str, dict] = {}
+    edges: set[tuple[str, str]] = set()
 
-    Las semillas nunca se eliminan, aunque queden aisladas.
-    """
-    seeds = {n for n, d in g.nodes(data=True) if d.get("type") == "seed"}
-    songs = {n for n, d in g.nodes(data=True) if d.get("type") == "song"}
-    reachable_from_seeds = seeds | set().union(*(nx.descendants(g, s) for s in seeds))
-    can_reach_songs = songs | set().union(*(nx.ancestors(g, t) for t in songs))
-    on_path = reachable_from_seeds & can_reach_songs
-    dead = [
-        n
-        for n, d in g.nodes(data=True)
-        if d.get("type") != "seed" and n not in on_path
-    ]
-    g.remove_nodes_from(dead)
+    def add_node(node_id: str, node_type: str, label: str, **extra) -> None:
+        nodes[node_id] = {"id": node_id, "type": node_type, "label": label, **extra}
 
+    for song, _ in seeds:
+        add_node(f"seed:{song['id']}", "seed", song["title"], detail=song["artist"])
+    for rec in recommendations:
+        song = rec["song"]
+        song_node = f"song:{song['id']}"
+        add_node(song_node, "song", song["title"], detail=song["artist"], score=rec["score"])
+        for reason in rec["reasons"]:
+            seed_id = reason["seedId"]
+            # Una instancia por resultado evita atribuir a otra canción del mismo artista
+            # la señal track.getSimilar que solo corresponde a esta grabación.
+            artist_node = f"artist:{seed_id}:{rec['artistId']}:{song['id']}"
+            add_node(artist_node, "artist", song["artist"], score=reason["score"])
+            edges.add((artist_node, song_node))
+            for tag in reason["sharedTags"]:
+                tag_node = f"tag:{seed_id}:{tag}"
+                add_node(tag_node, "tag", tag)
+                edges.update(((f"seed:{seed_id}", tag_node), (tag_node, artist_node)))
+            for signal in reason["signals"]:
+                signal_node = f"signal:{seed_id}:{signal}"
+                add_node(signal_node, "signal", SIGNAL_LABELS[signal])
+                edges.update(((f"seed:{seed_id}", signal_node), (signal_node, artist_node)))
+    for result in seed_results:
+        if result["status"] == "recommended":
+            continue
+        status_node = f"status:{result['seedId']}"
+        add_node(status_node, "status", "Sin resultados en esta tanda", detail=result["message"])
+        edges.add((f"seed:{result['seedId']}", status_node))
 
-def _export(g: nx.DiGraph) -> dict:
-    """Exporta el DiGraph al formato JSON esperado por el frontend."""
-    nodes = [
-        {"id": n, **attrs, "degree": g.degree(n)}
-        for n, attrs in g.nodes(data=True)
-    ]
-    edges = [{"from": u, "to": v} for u, v in g.edges()]
-    return {"nodes": nodes, "edges": edges}
+    sorted_edges = sorted(edges)
+    degrees: Counter[str] = Counter()
+    for source, target in sorted_edges:
+        degrees[source] += 1
+        degrees[target] += 1
 
-
-def build_graph(seeds: list[tuple[dict, Tags]], recommendations: list[dict], seed_results: list[dict]) -> dict:
-    """Export the per-reason topology as a NetworkX graph, including status nodes."""
-    result = build_reason_graph(seeds, recommendations, seed_results)
-    graph = nx.DiGraph()
-    for node in result["nodes"]:
-        graph.add_node(node["id"], **{key: value for key, value in node.items() if key != "id"})
-    graph.add_edges_from((edge["from"], edge["to"]) for edge in result["edges"])
-    return _export(graph)
+    return {
+        "nodes": [{**attrs, "degree": degrees[node_id]} for node_id, attrs in nodes.items()],
+        "edges": [{"from": source, "to": target} for source, target in sorted_edges],
+    }

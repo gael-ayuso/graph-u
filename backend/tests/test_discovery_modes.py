@@ -3,7 +3,7 @@
 import pytest
 from conftest import artist_dict, reachable_from, song_dict, uid
 
-from app import main
+from app import hybrid_engine
 from app import musicbrainz as mb
 
 pytestmark = pytest.mark.usefixtures("isolate_external_sources")
@@ -38,7 +38,7 @@ def catalog(monkeypatch):
 
 
 def request(client, monkeypatch, payload):
-    monkeypatch.setattr(main, "Random", lambda: Random(7))
+    monkeypatch.setattr(hybrid_engine, "Random", lambda: Random(7))
     response = client.post("/api/recommendations", json=payload)
     assert response.status_code == 200
     return response.json()

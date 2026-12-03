@@ -49,9 +49,6 @@ def rank(seeds: list[Tags], candidates: list[tuple[dict, Tags]], exclude: set[st
 
 # Peso de cada señal en la puntuación final (0-1).
 WEIGHTS = {"tags": 0.4, "songs": 0.25, "listeners": 0.2, "collab": 0.15}
-SIGNAL_LABELS = {"songs": "Canciones similares (Last.fm)", "versions": "Otra grabación de una canción similar (Last.fm)",
-                 "listeners": "Artistas similares (Last.fm)", "collab": "Colaboraciones",
-                 "graph": "Relaciones de MusicBrainz", "listens": "Sesiones de escucha de ListenBrainz"}
 
 # Señal de un artista candidato: (artista, puntuación 0-1, ids de las semillas que la originan).
 Signal = dict[str, tuple[dict, float, set[str]]]
@@ -119,40 +116,3 @@ def distribute(queues: list[Iterable[dict]], limit: int, per_artist: int = 2) ->
             pending.append(queue)
             break
     return list(selected.values())
-
-
-def build_graph(seeds: list[tuple[dict, Tags]], recommendations: list[dict], seed_results: list[dict]) -> dict:
-    """Ramas por semilla y resultado: una señal nunca crea caminos de otras canciones."""
-    nodes, edges = {}, set()
-
-    def node(id: str, type: str, label: str, **extra):
-        nodes[id] = {"id": id, "type": type, "label": label, **extra}
-
-    for song, _ in seeds:
-        node(f"seed:{song['id']}", "seed", song["title"], detail=song["artist"])
-    for rec in recommendations:
-        song = rec["song"]
-        song_node = f"song:{song['id']}"
-        node(song_node, "song", song["title"], detail=song["artist"], score=rec["score"])
-        for reason in rec["reasons"]:
-            seed_id = reason["seedId"]
-            # Una instancia por resultado evita atribuir a otra canción del mismo artista
-            # la señal track.getSimilar que solo corresponde a esta grabación.
-            artist_node = f"artist:{seed_id}:{rec['artistId']}:{song['id']}"
-            node(artist_node, "artist", song["artist"], score=reason["score"])
-            edges.add((artist_node, song_node))
-            for tag in reason["sharedTags"]:
-                tag_node = f"tag:{seed_id}:{tag}"
-                node(tag_node, "tag", tag)
-                edges.update(((f"seed:{seed_id}", tag_node), (tag_node, artist_node)))
-            for signal in reason["signals"]:
-                signal_node = f"signal:{seed_id}:{signal}"
-                node(signal_node, "signal", SIGNAL_LABELS[signal])
-                edges.update(((f"seed:{seed_id}", signal_node), (signal_node, artist_node)))
-    for result in seed_results:
-        if result["status"] == "recommended":
-            continue
-        status_node = f"status:{result['seedId']}"
-        node(status_node, "status", "Sin resultados en esta tanda", detail=result["message"])
-        edges.add((f"seed:{result['seedId']}", status_node))
-    return {"nodes": list(nodes.values()), "edges": [{"from": a, "to": b} for a, b in sorted(edges)]}

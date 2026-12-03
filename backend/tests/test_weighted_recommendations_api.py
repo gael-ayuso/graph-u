@@ -5,13 +5,13 @@ from unittest.mock import MagicMock, Mock
 
 import psycopg
 import pytest
-from conftest import reachable_from, song_dict, uid
-
-from app import listenbrainz, main, tag_recommendations
-from app import musicbrainz as mb
 from app.auth import ServiceAPIError
 from app.tag_model import build_from_records
 from app.weighted_recommendations import VERSION
+from conftest import reachable_from, song_dict, uid
+
+from app import graph_engine, listenbrainz, tag_recommendations, tfidf_engine
+from app import musicbrainz as mb
 
 pytestmark = pytest.mark.usefixtures("isolate_external_sources")
 
@@ -150,8 +150,8 @@ def weighted_env(monkeypatch):
     )
     listens_loader = Mock(return_value={})
 
-    monkeypatch.setattr(main, "_recommend_tfidf", tags_loader)
-    monkeypatch.setattr(main, "_recommend_graph", graph_loader)
+    monkeypatch.setattr(tfidf_engine, "recommend_tfidf", tags_loader)
+    monkeypatch.setattr(graph_engine, "recommend_graph", graph_loader)
     monkeypatch.setattr(listenbrainz, "similar_recordings", listens_loader)
 
     return SimpleNamespace(

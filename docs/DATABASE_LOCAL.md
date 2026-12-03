@@ -125,4 +125,4 @@ Comparte el repositorio con `compose.yaml`, `.env.example`, `package.json`, el a
 
 Si necesitan registros de ejemplo, se pueden incorporar mediante un script de semillas o importar desde una exportación de PostgreSQL. Si necesitan trabajar sobre los mismos registros en tiempo real, deben conectarse a una base central en lugar de usar una base local por persona.
 
-Esta configuración levanta la base de la aplicación. El backend FastAPI se inicia por separado siguiendo [backend/README.md](../backend/README.md). El catálogo local de MusicBrainz es independiente y no se instala con este servicio `db`.
+Esta configuración levanta la base de la aplicación. El backend FastAPI se inicia por separado siguiendo [docs/backend/README.md](backend/README.md). El catálogo local de MusicBrainz es independiente y no se instala con este servicio `db`.

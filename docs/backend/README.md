@@ -1,6 +1,6 @@
 # Backend de GraphU (FastAPI)
 
-API en Python que concentra el acceso de solo lectura a MusicBrainz, el catálogo unificado y el recomendador. Next.js la llama desde el servidor (`lib/musicbrainz.ts` y `lib/music-library/catalog.ts`), así el navegador nunca habla con ella ni con MusicBrainz PostgreSQL directamente.
+API en Python (`backend/`) que concentra el acceso de solo lectura a MusicBrainz, el catálogo unificado, la expansión de grafos y los motores de recomendación. Next.js la llama desde el servidor (`lib/musicbrainz.ts` y `lib/music-library/catalog.ts`), así el navegador nunca habla con ella ni con MusicBrainz PostgreSQL directamente.
 
 ## Puesta en marcha
 
@@ -8,8 +8,8 @@ Requiere **Python 3.11+**. Mantén esta terminal abierta mientras uses la aplica
 
 ### 1. Crear el entorno virtual e instalar dependencias (primera vez)
 
-- [requirements.txt](requirements.txt): dependencias de ejecución del backend (`fastapi`, `uvicorn[standard]`, `httpx`, `scikit-learn`, `psycopg[binary]`).
-- [requirements-dev.txt](requirements-dev.txt): incluye `requirements.txt` más las herramientas de desarrollo (`pytest` y `ruff`).
+- [backend/requirements.txt](../../backend/requirements.txt): dependencias de ejecución del backend (`fastapi`, `uvicorn[standard]`, `httpx`, `scikit-learn`, `psycopg[binary]`, `networkx`).
+- [backend/requirements-dev.txt](../../backend/requirements-dev.txt): incluye `requirements.txt` más las herramientas de desarrollo (`pytest` y `ruff`).
 
 **Windows (PowerShell o CMD):**
 
@@ -73,8 +73,10 @@ El backend valida su configuración en `backend/app/config.py`, abre las conexio
 | `MUSICBRAINZ_ALLOW_PUBLIC_FALLBACK` | Entorno del proceso o `.env.local` | Opcional (`true`/`false`, por defecto `true`): permite respaldar con `musicbrainz.org/ws/2` si el catálogo local no responde |
 | `MUSICBRAINZ_DB_CONNECT_TIMEOUT` | Entorno del proceso o `.env.local` | Opcional (segundos, `1–30`, por defecto `2`) |
 | `MUSICBRAINZ_DB_STATEMENT_TIMEOUT_MS` | Entorno del proceso o `.env.local` | Opcional (milisegundos, `500–60000`, por defecto `8000`) |
-| `LASTFM_API_KEY` | Entorno del proceso o `.env.local` de la raíz | Opcional; activa las señales de Last.fm (`track.getSimilar` y `artist.getSimilar`). Sin ella se recomienda solo con etiquetas y colaboraciones |
-| `MUSICBRAINZ_USER_AGENT` | Entorno del proceso o `.env.local` de la raíz | Opcional; identifica la aplicación ante MusicBrainz (por defecto `"GraphU/0.1 (proyecto academico)"`) |
+| `LASTFM_API_KEY` | Entorno del proceso o `.env.local` de la raíz | Opcional; activa las señales de Last.fm (`track.getSimilar` y `artist.getSimilar`) en la estrategia `hybrid`. Sin ella se recomienda solo con etiquetas y colaboraciones |
+| `MUSICBRAINZ_USER_AGENT` | Entorno del proceso o `.env.local` de la raíz | Opcional; identifica la aplicación ante MusicBrainz y ListenBrainz (por defecto `"GraphU/0.1 (proyecto academico)"`) |
+| `GRAPHU_TAG_MODEL_DIR` | Entorno del proceso o `.env.local` de la raíz | Requerida para `tfidf_cosine` y la señal de etiquetas de `weighted_hybrid`; apunta al directorio donde reside `active.json` del modelo TF-IDF publicado (ver [TAG_MODEL.md](TAG_MODEL.md)) |
+| `GRAPHU_WEIGHTED_WEIGHTS` | Entorno del proceso o `.env.local` de la raíz | Opcional; objeto JSON con pesos no negativos `{"tags":...,"graph":...,"listens":...}` que sumen `1` para `weighted_hybrid` (ver [WEIGHTED_HYBRID.md](WEIGHTED_HYBRID.md)) |
 
 #### Checklist de autenticación interna para despliegues
 
@@ -91,7 +93,7 @@ La comparación admite una edición por palabra de 4–7 caracteres y hasta dos 
 
 **API pública:** no necesita preparación. Tras una respuesta normal vacía en `/api/music/search` hace una consulta Lucene difusa por palabras (hasta 100 candidatos), valida ambos campos y ordena por cercanía.
 
-**Catálogo PostgreSQL local:** ejecuta una vez [sql/enable_fuzzy_search.sql](sql/enable_fuzzy_search.sql) en la base del catálogo MusicBrainz, con un usuario que pueda instalar extensiones y crear índices. Es independiente de la base de la aplicación y de las migraciones Prisma.
+**Catálogo PostgreSQL local:** ejecuta una vez [backend/sql/enable_fuzzy_search.sql](../../backend/sql/enable_fuzzy_search.sql) en la base del catálogo MusicBrainz, con un usuario que pueda instalar extensiones y crear índices. Es independiente de la base de la aplicación y de las migraciones Prisma.
 
 ```powershell
 psql -X "$env:MUSICBRAINZ_DATABASE_URL" -f backend/sql/enable_fuzzy_search.sql
@@ -132,20 +134,28 @@ En Linux/macOS sustituye `.venv/Scripts/python` por `.venv/bin/python`.
 | GET | `/api/catalog/artists/{mbid}` | Ficha completa de artista con redirección, etiquetas, discografía (`albums[]` como `release-group`), `topRecordings[]` y `relations[]` |
 | GET | `/api/catalog/albums/{mbid}` | Ficha de álbum canónico (`release-group`) con `representativeRelease`, lista de ediciones concretas únicas (`releases[]`) y `tracks[]` |
 | GET | `/api/catalog/covers/{recording\|artist\|release-group}/{mbid}` | Resuelve `{ releaseMbid, releaseGroupMbid }` para el proxy de portadas de Next.js |
+| GET | `/api/graph/neighbors?type=recording\|artist&mbid=&version=` | Expansión acotada de solo lectura de un vecindario de relaciones en MusicBrainz local (hasta 50 aristas) |
 | GET | `/api/music/search?q=&artist=` | Busca canciones oficiales (compatibilidad con `/explorar`). Devuelve `{ songs: Song[] }` |
-| POST | `/api/recommendations` | Cuerpo `{ seeds: [mbid, ...] (1-10), limit?: 1-30, excludeArtists?: [mbid, ...], excludeRecordings?: [mbid, ...], excludeVersions?: [{ artistId, title }, ...] }`. Devuelve `{ seedTags, recommendations, seedResults, graph }` |
+| POST | `/api/recommendations` | Cuerpo `{ seeds: [mbid, ...] (1-10), strategy?: "hybrid"\|"tfidf_cosine"\|"graph_pagerank"\|"weighted_hybrid", discoveryMode?, allowExplicit?, preferredTags?, limit?: 1-30, excludeArtists?, excludeRecordings?, rejectedRecordingIds?, excludeVersions? }`. Despacha al motor seleccionado (`hybrid_engine`, `tfidf_engine`, `graph_engine` o `weighted_engine`) |
+| POST | `/api/recommendations/tfidf` | Consulta directa al modelo TF-IDF publicado (`strategy: "tfidf_cosine"`, `seeds`, `limit`, `excludeRecordings`) |
 
 Los errores del catálogo y de autenticación interna devuelven `{ detail: "mensaje en español", code: "CODIGO_ESTABLE" }` sin exponer secretos ni trazas internas.
 
-## Cómo recomienda (RF-19, RF-20)
+## Estrategias de recomendación
 
-MusicBrainz **no tiene un endpoint de recomendaciones** (`/ws/2/recommendation` devuelve 404); solo guarda metadatos. El recomendador es **híbrido** y combina cuatro señales:
+MusicBrainz **no tiene un endpoint de recomendaciones** (`/ws/2/recommendation` devuelve 404); solo guarda metadatos. El backend implementa cuatro estrategias seleccionables mediante `strategy`:
 
-| Señal | Fuente | Qué mide | Peso |
-| --- | --- | --- | --- |
-| Etiquetas | MusicBrainz (`artist_tag` local o `/artist?query=tag:...`) | Contenido: TF-IDF y coseno sobre las etiquetas de la comunidad | 0.4 |
-| Canciones similares | Last.fm `track.getSimilar` | Filtrado colaborativo a nivel de **canción** (scrobbles) | 0.25 |
-| Artistas similares | Last.fm `artist.getSimilar` | Filtrado colaborativo a nivel de artista | 0.2 |
-| Colaboraciones | MusicBrainz (créditos de grabaciones y relaciones `member of band` / `collaboration`) | Artistas que han hecho featurings o comparten banda con los tuyos | 0.15 |
+1. **`hybrid` (predeterminada, `backend/app/hybrid_engine.py`):** combina cuatro señales normalizadas respecto al mejor candidato de cada señal, repartiendo pesos solo entre las señales con datos:
 
-`puntuación = 0.4·etiquetas + 0.25·canciones + 0.2·artistas + 0.15·colaboración`. Cada señal va de 0 a 1 respecto a su mejor candidato (el coseno de etiquetas también se divide entre el mejor). El peso se reparte **solo entre las señales que devolvieron datos**.
+   | Señal | Fuente | Qué mide | Peso |
+   | --- | --- | --- | --- |
+   | Etiquetas | MusicBrainz (`artist_tag` local o `/artist?query=tag:...`) | Contenido: TF-IDF y coseno sobre las etiquetas de la comunidad | 0.4 |
+   | Canciones similares | Last.fm `track.getSimilar` | Filtrado colaborativo a nivel de **canción** (scrobbles) | 0.25 |
+   | Artistas similares | Last.fm `artist.getSimilar` | Filtrado colaborativo a nivel de artista | 0.2 |
+   | Colaboraciones | MusicBrainz (créditos de grabaciones y relaciones `member of band` / `collaboration`) | Artistas que han hecho featurings o comparten banda con los tuyos | 0.15 |
+
+   `puntuación = 0.4·etiquetas + 0.25·canciones + 0.2·artistas + 0.15·colaboración`.
+
+2. **`tfidf_cosine` (`backend/app/tfidf_engine.py`):** similitud coseno sobre el modelo offline publicado por shards de `recording_tag`, con respaldo contextual de álbum/artista para semillas sin etiquetas propias. Ver [TAG_MODEL.md](TAG_MODEL.md).
+3. **`graph_pagerank` (`backend/app/graph_engine.py`):** Personalized PageRank dirigido con NetworkX sobre subgrafos acotados de relaciones locales en MusicBrainz, con caminos ilustrativos y contrato `relationGraph`. Ver [GRAPH_MODEL.md](GRAPH_MODEL.md).
+4. **`weighted_hybrid` (`backend/app/weighted_engine.py`):** combinación ponderada de etiquetas TF-IDF, grafo PageRank y similitud colaborativa de ListenBrainz Labs, con redistribución de pesos disponibles y diversificación por rondas de artista. Ver [WEIGHTED_HYBRID.md](WEIGHTED_HYBRID.md) y [LISTENBRAINZ_PROVIDER.md](LISTENBRAINZ_PROVIDER.md).

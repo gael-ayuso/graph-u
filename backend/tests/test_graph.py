@@ -1,4 +1,4 @@
-﻿"""Pruebas de la exportación NetworkX y el grafo por razón vigente."""
+"""Pruebas del grafo explicativo por razón y cálculo de grados."""
 
 import sys
 from pathlib import Path
@@ -6,8 +6,7 @@ from pathlib import Path
 import networkx as nx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.graph import _export, _prune, build_graph
-from app.recommender import build_graph as build_reason_graph
+from app.graph import build_graph
 
 
 def test_build_graph_and_degree():
@@ -28,20 +27,6 @@ def test_build_graph_and_degree():
     }
 
 
-def test_prune_removes_dead_nodes_and_keeps_isolated_seeds():
-    g = nx.DiGraph()
-    g.add_nodes_from([("s1", {"type": "seed"}), ("s2", {"type": "seed"}), ("tag", {"type": "tag"}),
-                      ("artist", {"type": "artist"}), ("song", {"type": "song"}),
-                      ("orphan-tag", {"type": "tag"}), ("dead-artist", {"type": "artist"}),
-                      ("orphan-song", {"type": "song"})])
-    g.add_edges_from([("s1", "tag"), ("tag", "artist"), ("artist", "song"), ("dead-artist", "orphan-song")])
-    _prune(g)
-    assert set(g.nodes) == {"s1", "s2", "tag", "artist", "song"}
-    exported = _export(g)
-    assert next(n for n in exported["nodes"] if n["id"] == "s2")["degree"] == 0
-    assert all(e["from"] in g and e["to"] in g for e in exported["edges"])
-
-
 def test_repeated_ids_empty_recommendations_and_status():
     seeds = [({"id": "s1", "title": "Seed", "artist": "Artist"}, {}),
              ({"id": "s1", "title": "Seed", "artist": "Artist"}, {}),
@@ -59,14 +44,17 @@ def test_repeated_ids_empty_recommendations_and_status():
     assert build_graph([], [], []) == {"nodes": [], "edges": []}
 
 
-def test_adapter_preserves_reason_topology_without_fabricating_shared_paths():
+def test_preserves_reason_topology_without_fabricating_shared_paths():
     seeds = [({"id": sid, "title": sid, "artist": sid}, {}) for sid in ("s1", "s2")]
     recs = [{"song": {"id": f"r{i}", "title": f"r{i}", "artist": "Shared"}, "score": 0.9, "artistId": "a",
              "reasons": [{"seedId": f"s{i}", "score": 0.9, "sharedTags": [], "signals": ["songs"]}]} for i in (1, 2)]
     graph = build_graph(seeds, recs, [])
-    reference = build_reason_graph(seeds, recs, [])
-    assert [{k: v for k, v in node.items() if k != "degree"} for node in graph["nodes"]] == reference["nodes"]
-    assert {(e["from"], e["to"]) for e in graph["edges"]} == {(e["from"], e["to"]) for e in reference["edges"]}
     g = nx.DiGraph((e["from"], e["to"]) for e in graph["edges"])
+    assert {node["id"]: node["degree"] for node in graph["nodes"]} == {
+        "seed:s1": 1, "seed:s2": 1,
+        "signal:s1:songs": 2, "signal:s2:songs": 2,
+        "artist:s1:a:r1": 2, "artist:s2:a:r2": 2,
+        "song:r1": 1, "song:r2": 1,
+    }
     assert nx.has_path(g, "seed:s1", "song:r1") and not nx.has_path(g, "seed:s1", "song:r2")
     assert nx.has_path(g, "seed:s2", "song:r2") and not nx.has_path(g, "seed:s2", "song:r1")

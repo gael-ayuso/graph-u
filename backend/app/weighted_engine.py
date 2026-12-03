@@ -1,16 +1,17 @@
 """Compose the existing recommendation engines with aggregate listening sessions."""
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
 
 import psycopg
 
 from . import musicbrainz as mb
 from . import musicbrainz_db as catalog
+from . import recommendation_common as common
 from .auth import ServiceAPIError
 from .config import read_env
 from .content import explicit_metadata
 from .graph import build_graph
+from .recommendation_common import RecommendationRequest
 from .weighted_recommendations import (
     VERSION,
     Channel,
@@ -18,9 +19,6 @@ from .weighted_recommendations import (
     configure_weights,
     dataset_hash,
 )
-
-if TYPE_CHECKING:
-    from .main import RecommendationRequest
 
 
 def _catalog_error(
@@ -30,7 +28,7 @@ def _catalog_error(
 
 
 def _source(
-    loader: Callable[["RecommendationRequest"], dict], body: "RecommendationRequest"
+    loader: Callable[[RecommendationRequest], dict], body: RecommendationRequest
 ) -> tuple[Channel, set[str]]:
     try:
         data = loader(body)
@@ -83,12 +81,12 @@ def _eligible(
     return bool(
         artist
         and artist not in blocked_artists
-        and (artist, song["title"].strip().casefold()) not in blocked_versions
+        and (artist, common.normalize_title(song["title"])) not in blocked_versions
     )
 
 
 def _listening_candidates(
-    body: "RecommendationRequest",
+    body: RecommendationRequest,
     dsn: str,
     seed_profiles: dict[str, tuple[dict, dict, str | None]],
     rows: dict[str, dict[str, float]],
@@ -142,7 +140,7 @@ def _listening_candidates(
 
 
 def _verify_candidates(
-    body: "RecommendationRequest",
+    body: RecommendationRequest,
     dsn: str,
     channels: dict[str, Channel],
     seeds: dict[str, tuple[dict, dict, str | None]],
@@ -154,11 +152,7 @@ def _verify_candidates(
         for item in body.seeds + body.exclude_recordings + body.rejected_recording_ids
     }
     artist_ids = {str(artist) for artist in body.exclude_artists}
-    versions = {
-        (str(item.artist_id), item.title.strip().casefold())
-        for item in body.exclude_versions
-    }
-    requested_artists = artist_ids | {artist for artist, _ in versions}
+    versions = common.excluded_version_set(body.exclude_versions)
     all_ids = blocked_ids | {
         mbid for channel in channels.values() for mbid in channel.candidates
     }
@@ -169,16 +163,18 @@ def _verify_candidates(
         with conn.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         identities = catalog.resolve_recording_ids(dsn, all_ids)
-        artists = catalog.resolve_artist_ids(dsn, requested_artists)
-        if set(identities) != all_ids or set(artists) != requested_artists:
+        if set(identities) != all_ids:
             raise _catalog_error()
+        blocked_artists, blocked_versions = common.expand_local_artist_exclusions(
+            dsn,
+            artist_ids,
+            versions,
+            error_detail="No se pudo verificar el catálogo de la combinación ponderada.",
+            error_code="WEIGHTED_CATALOG_UNAVAILABLE",
+        )
         if any(identities[seed] != profile[0]["id"] for seed, profile in seeds.items()):
             raise _catalog_error()
         blocked = blocked_ids | {identities[mbid] for mbid in blocked_ids}
-        blocked_artists = artist_ids | {artists[artist] for artist in artist_ids}
-        blocked_versions = versions | {
-            (artists[artist], title) for artist, title in versions
-        }
 
         for name in ("tags", "graph"):
             channel = channels[name]
@@ -249,22 +245,22 @@ def _seed_results(seed_ids, profiles, ranked, selected, limited):
                 "Las señales disponibles no encontraron canciones elegibles.",
             )
         details.append(
-            {
-                "seedId": seed,
-                "title": profile[0]["title"] if profile else "Canción no disponible",
-                "artist": profile[0]["artist"] if profile else "",
-                "artistId": profile[2] if profile else None,
-                "status": status,
-                "message": message,
-                "searchLimited": bool(profile and seed in limited),
-                "recommendationIds": ids,
-            }
+            common.make_seed_result(
+                seed_id=seed,
+                title=profile[0]["title"] if profile else "Canción no disponible",
+                artist=profile[0]["artist"] if profile else "",
+                artist_id=profile[2] if profile else None,
+                status=status,
+                message=message,
+                recommendation_ids=ids,
+                search_limited=bool(profile and seed in limited),
+            )
         )
     return details
 
 
 def recommend_weighted(
-    body: "RecommendationRequest", recommend_tags, recommend_graph
+    body: RecommendationRequest, recommend_tags, recommend_graph
 ) -> dict:
     if body.preferred_tags or body.discovery_mode != "balanced":
         raise ServiceAPIError(

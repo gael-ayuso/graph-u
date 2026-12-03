@@ -25,7 +25,7 @@ const VisGraph = dynamic(() => import("react-vis-graph-wrapper"), {
   loading: () => <LoadingState variant="graph" message="Cargando visualización del grafo..." />,
 });
 
-// Paleta Gruvbox Dark de DESIGN.md.
+// Paleta Gruvbox Dark de docs/DESIGN.md.
 const COLORS = { seed: "#fabd2f", tag: "#8ec07c", signal: "#83a598", artist: "#fe8019", song: "#b8bb26", status: "#ebdbb2", ink: "#282828", cream: "#ebdbb2", olive: "#665c54" };
 const LEGEND: [GraphNode["type"], string][] = [["seed", "Tu canción"], ["tag", "Etiqueta"], ["signal", "Señal musical"], ["artist", "Artista"], ["song", "Recomendada"], ["status", "Sin resultados"]];
 

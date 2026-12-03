@@ -7,7 +7,7 @@ import psycopg
 import pytest
 from conftest import song_dict, uid
 
-from app import main
+from app import graph_engine
 from app import musicbrainz as mb
 
 pytestmark = pytest.mark.usefixtures("isolate_external_sources")
@@ -67,7 +67,7 @@ def catalog(monkeypatch):
     monkeypatch.setattr(mb.mb_db, "recording_profile", profile)
     monkeypatch.setattr(mb.mb_db, "recording_content_metadata", content)
     monkeypatch.setattr(mb, "recording_check", CATALOG_RECORDING_CHECK)
-    monkeypatch.setattr(main.musicbrainz_graph, "neighbors", neighbors)
+    monkeypatch.setattr(graph_engine.musicbrainz_graph, "neighbors", neighbors)
     return SimpleNamespace(
         adjacency=adjacency,
         profiles=profiles,
@@ -210,7 +210,7 @@ def test_graph_requires_a_local_catalog(client, catalog, monkeypatch):
 
 
 def test_graph_maps_real_nonconvergence_to_503(client, catalog, monkeypatch):
-    monkeypatch.setitem(main.GRAPH_CONFIG, "max_iter", 1)
+    monkeypatch.setitem(graph_engine.GRAPH_CONFIG, "max_iter", 1)
 
     assert_graph_error(post_graph(client), "GRAPH_DID_NOT_CONVERGE")
     catalog.profile.assert_called_once_with(DSN, SEED)
@@ -316,7 +316,7 @@ def test_graph_preserves_complete_batch_if_diagnostic_budget_expires(
             checks_after_candidate += 1
         return 100.0 if checks_after_candidate > 1 else 0.0
 
-    monkeypatch.setattr(main, "time", SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(graph_engine, "time", SimpleNamespace(monotonic=monotonic))
     response = post_graph(client, seeds=[SEED, other_seed, isolated_seed], limit=1)
 
     assert response.status_code == 200, response.text

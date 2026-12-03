@@ -1,8 +1,8 @@
 import pytest
 from conftest import artist_dict, reachable_from, song_dict, uid
 
-from app import main
 from app import musicbrainz as mb
+from app import recommendation_common
 
 pytestmark = pytest.mark.usefixtures("isolate_external_sources")
 
@@ -20,7 +20,7 @@ def test_invalid_preferences_rejected_before_source(client, monkeypatch, field, 
 
 
 def test_tags_normalize_and_deduplicate():
-    body = main.RecommendationRequest.model_validate({"seeds": [uid(1)], "preferredTags": [" Jazz ", "JAZZ", "Straße", "STRASSE"]})
+    body = recommendation_common.RecommendationRequest.model_validate({"seeds": [uid(1)], "preferredTags": [" Jazz ", "JAZZ", "Straße", "STRASSE"]})
     assert body.preferred_tags == ["jazz", "strasse"]
     assert body.allow_explicit is True
 

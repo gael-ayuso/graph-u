@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from uuid import UUID
-
 from fastapi import APIRouter, Depends, Query
 
 from . import musicbrainz as mb
 from .auth import ServiceAPIError, verify_internal_auth
+from .recommendation_common import validate_uuid
 
 CATALOG_ENTITY_TYPES = frozenset({"recording", "artist", "album"})
 COVER_ENTITY_TYPES = frozenset({"recording", "artist", "release-group"})
@@ -23,15 +22,10 @@ router = APIRouter(
 
 def _validate_mbid_param(mbid: str) -> str:
     cleaned = mbid.strip()
-    if len(cleaned) != 36:
-        raise ServiceAPIError(400, "El identificador MBID no es válido.", "INVALID_MBID")
     try:
-        parsed = UUID(cleaned)
+        return str(validate_uuid(cleaned))
     except ValueError as error:
         raise ServiceAPIError(400, "El identificador MBID no es válido.", "INVALID_MBID") from error
-    if str(parsed) != cleaned.lower():
-        raise ServiceAPIError(400, "El identificador MBID no es válido.", "INVALID_MBID")
-    return cleaned.lower()
 
 
 def _validate_search_inputs(entity_type: str, q: str, artist: str) -> tuple[str, str, str]:

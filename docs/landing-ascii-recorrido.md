@@ -35,7 +35,7 @@ A diferencia de una herramienta analítica o un visor técnico, la **Landing Pag
 | **Iniciar sesión** | `/sign-in` | **Utilidad / Nav** | Texto Cream (`#ebdbb2`), realce en hover/foco. | Acceso para usuarios existentes en Clerk. |
 | **Cómo funciona / Recorrido** | `#como-funciona` / `#recorrido` | **Navegación interna**| Texto plano mono Cream (`#ebdbb2`). | Salto accesible a los bloques explicativos de la landing. |
 | **MusicBrainz** | `https://musicbrainz.org/` | **Atribución externa** | Enlace externo con `rel="noreferrer"`. | Fuente abierta de datos catalográficos. |
-| **Fuentes de carátulas** | `public/music/SOURCES.md` | **Documentación interna** | Enlace a registro de procedencia. | Cover Art Archive (imágenes originales sin modificar). |
+| **Fuentes de carátulas** | `docs/MUSIC_SOURCES.md` | **Documentación interna** | Enlace a registro de procedencia. | Cover Art Archive (imágenes originales sin modificar). |
 | **Motivos ASCII Magic** | `docs/ascii-magic-recorrido.json` | **Documentación interna** | Decoraciones generadas por MCP ASCII Magic. | Vinilo geométrico y onda sonora decorativa. |
 
 ---

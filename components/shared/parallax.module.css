@@ -1,0 +1,118 @@
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: -10;
+  pointer-events: none;
+  overflow: clip;
+  user-select: none;
+  contain: strict;
+}
+
+.layer {
+  position: absolute;
+  will-change: transform;
+}
+
+.railLeft,
+.railRight {
+  top: 0;
+  margin: 0;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  letter-spacing: 0.08em;
+  color: color-mix(in srgb, var(--cream) 40%, var(--olive));
+  opacity: 0.34;
+  white-space: pre;
+}
+
+.railLeft {
+  left: clamp(8px, 1.3vw, 22px);
+}
+
+.railRight {
+  right: clamp(8px, 1.3vw, 22px);
+  text-align: right;
+}
+
+.vinylWrap {
+  right: clamp(-92px, -3vw, 18px);
+  top: 0;
+}
+
+.vinylPre {
+  margin: 0;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: clamp(5.5px, 0.78vw, 10.5px);
+  line-height: 1;
+  color: color-mix(in srgb, var(--clay) 58%, var(--cream));
+  opacity: 0.38;
+  transform-origin: 50% 50%;
+}
+
+.vinylSpin {
+  animation: backdrop-vinyl-spin 34s linear infinite;
+}
+
+.wavePre {
+  left: clamp(-68px, -2vw, 18px);
+  top: 0;
+  margin: 0;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: clamp(6px, 0.85vw, 12.5px);
+  line-height: 1;
+  color: color-mix(in srgb, var(--clay) 50%, var(--cream));
+  opacity: 0.34;
+}
+
+.constellationPre {
+  right: clamp(-36px, 2vw, 46px);
+  top: 0;
+  margin: 0;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: clamp(8px, 0.8vw, 11.5px);
+  line-height: 1.25;
+  color: color-mix(in srgb, var(--graph-green) 65%, var(--cream));
+  opacity: 0.3;
+}
+
+.constellationSecondary {
+  left: clamp(-32px, 1.8vw, 42px);
+  right: auto;
+  color: color-mix(in srgb, var(--graph-aqua) 62%, var(--cream));
+  opacity: 0.24;
+}
+
+@keyframes backdrop-vinyl-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+@media (max-width: 760px) {
+  .railLeft,
+  .railRight,
+  .constellationSecondary {
+    display: none;
+  }
+
+  .vinylPre,
+  .wavePre {
+    opacity: 0.2;
+  }
+
+  .constellationPre {
+    opacity: 0.18;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .layer {
+    will-change: auto;
+    transform: none !important;
+  }
+
+  .vinylSpin {
+    animation: none;
+  }
+}

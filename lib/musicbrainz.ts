@@ -1,76 +1,167 @@
-﻿import "server-only";
-import { Pool } from "pg";
-import type { Song } from "./musicbrainz-types";
+import "server-only";
+import type { RecommendationOptions, RecommendationResponse, Song } from "./musicbrainz-types";
+
+export const INTERNAL_AUTH_HEADER = "X-GraphU-Internal-Token";
 
 export class MusicBrainzError extends Error {
-  constructor(message: string, public readonly status: number) {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly code?: string
+  ) {
     super(message);
     this.name = "MusicBrainzError";
   }
 }
 
-const globalMusic = globalThis as typeof globalThis & {
-  graphUMusicPool?: Pool;
-  graphUMusicConnectionString?: string;
-};
-
-function getMusicDb() {
-  const connectionString = process.env.MUSICBRAINZ_DATABASE_URL;
-  if (!connectionString) {
-    throw new MusicBrainzError("No está configurada la conexión de MusicBrainz local.", 503);
+export function getBackendBaseUrl(): string {
+  const configured = process.env.BACKEND_URL;
+  if (configured === undefined) {
+    return "http://127.0.0.1:8000";
   }
-  if (!globalMusic.graphUMusicPool || globalMusic.graphUMusicConnectionString !== connectionString) {
-    if (globalMusic.graphUMusicPool) void globalMusic.graphUMusicPool.end().catch(() => {});
-    const pool = new Pool({
-      connectionString,
-      max: 3,
-      connectionTimeoutMillis: 5_000,
-      idleTimeoutMillis: 30_000,
-      options: "-c default_transaction_read_only=on -c statement_timeout=8000",
-    });
-    // pg removes failed idle connections; handle the event without exposing credentials.
-    pool.on("error", () => {});
-    globalMusic.graphUMusicPool = pool;
-    globalMusic.graphUMusicConnectionString = connectionString;
-  }
-  return globalMusic.graphUMusicPool;
+  return configured.trim().replace(/\/+$/, "");
 }
 
-const SQL = String.raw`
-  SELECT r.gid::text AS id, r.name AS title, ac.name AS artist,
-         NULL::text AS release, r.length AS duration, NULLIF(r.comment, '') AS comment
-  FROM musicbrainz.recording r
-  JOIN musicbrainz.artist_credit ac ON ac.id = r.artist_credit
-  WHERE ($1 = '' OR r.name ILIKE $2 ESCAPE E'\\')
-    AND ($3 = '' OR ac.name ILIKE $4 ESCAPE E'\\')
-  ORDER BY CASE WHEN lower(r.name) = lower($1) THEN 0 ELSE 1 END,
-           r.name, r.id
-  LIMIT 20
-`;
+export function buildInternalBackendHeaders(
+  extra?: HeadersInit
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (extra) {
+    new Headers(extra).forEach((value, key) => {
+      headers[key] = value;
+    });
+  }
+  const internalToken = process.env.GRAPHU_INTERNAL_API_TOKEN?.trim();
+  if (internalToken) {
+    headers[INTERNAL_AUTH_HEADER] = internalToken;
+  }
+  return headers;
+}
 
-function pattern(value: string) {
-  return `%${value.replace(/[\\%_]/g, "\\$&")}%`;
+function isTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.name === "TimeoutError" ||
+    error.name === "AbortError" ||
+    error.message.toLowerCase().includes("timed out")
+  );
+}
+
+// FastAPI (backend/) concentra el acceso a MusicBrainz y las recomendaciones.
+export async function backendFetch<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = 60_000
+): Promise<T> {
+  const baseUrl = getBackendBaseUrl();
+  if (!baseUrl) {
+    throw new MusicBrainzError(
+      "El backend musical de GraphU no está configurado.",
+      503,
+      "CATALOG_UNAVAILABLE"
+    );
+  }
+
+  const headers = buildInternalBackendHeaders(init?.headers);
+  const requestInit: RequestInit = {
+    ...init,
+    cache: "no-store",
+    signal: AbortSignal.timeout(timeoutMs),
+  };
+  if (Object.keys(headers).length > 0) {
+    requestInit.headers = headers;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${path}`, requestInit);
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      throw new MusicBrainzError(
+        "La consulta al catálogo musical tardó demasiado. Inténtalo de nuevo.",
+        503,
+        "CATALOG_TIMEOUT"
+      );
+    }
+    throw new MusicBrainzError(
+      "No se pudo conectar con el backend de GraphU. Comprueba que esté en ejecución.",
+      503,
+      "CATALOG_UNAVAILABLE"
+    );
+  }
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const code =
+      data && typeof data.code === "string" ? data.code : undefined;
+    if (response.status === 401 || response.status === 403) {
+      throw new MusicBrainzError(
+        "No se pudo autenticar la comunicación interna con el servicio musical.",
+        503,
+        "CATALOG_UNAVAILABLE"
+      );
+    }
+    if (response.status >= 500) {
+      if (code === "TFIDF_LOCAL_CATALOG_REQUIRED") {
+        throw new MusicBrainzError(
+          "Esta búsqueda requiere el catálogo local para comprobar todas las exclusiones. Inténtalo cuando esté disponible.",
+          503,
+          code,
+        );
+      }
+      if (code === "RECOMMENDATION_LOCAL_CATALOG_REQUIRED") {
+        throw new MusicBrainzError(
+          "Esta búsqueda requiere el catálogo local para comprobar todas las exclusiones. Inténtalo cuando esté disponible.",
+          503,
+          code,
+        );
+      }
+      if (code === "CATALOG_TIMEOUT") {
+        throw new MusicBrainzError(
+          "La consulta al catálogo musical tardó demasiado. Inténtalo de nuevo.",
+          503,
+          "CATALOG_TIMEOUT"
+        );
+      }
+      if (code === "INTERNAL_AUTH_MISCONFIGURED") {
+        throw new MusicBrainzError(
+          "El servicio musical no está disponible temporalmente.",
+          503,
+          "CATALOG_UNAVAILABLE"
+        );
+      }
+      const safeDetail =
+        code === "CATALOG_UNAVAILABLE" && data && typeof data.detail === "string"
+          ? data.detail
+          : "El backend de GraphU no pudo completar la solicitud.";
+      throw new MusicBrainzError(safeDetail, 503, code ?? "CATALOG_UNAVAILABLE");
+    }
+    const detail =
+      data && typeof data.detail === "string"
+        ? data.detail
+        : "El backend de GraphU no pudo completar la solicitud.";
+    throw new MusicBrainzError(detail, response.status, code);
+  }
+  return data as T;
 }
 
 export async function searchSongs(title: string, artist: string): Promise<Song[]> {
-  try {
-    const db = getMusicDb();
-    const catalog = await db.query<{ recording: string | null; credit: string | null }>(
-      "SELECT to_regclass('musicbrainz.recording')::text AS recording, to_regclass('musicbrainz.artist_credit')::text AS credit",
-    );
-    if (!catalog.rows[0]?.recording || !catalog.rows[0]?.credit) {
-      throw new MusicBrainzError("La base local de MusicBrainz todavía no tiene el catálogo importado.", 503);
-    }
-    const result = await db.query<Song>(SQL, [title, pattern(title), artist, pattern(artist)]);
-    return result.rows;
-  } catch (error) {
-    if (error instanceof MusicBrainzError) throw error;
-    const code = error && typeof error === "object" && "code" in error ? error.code : null;
-    throw new MusicBrainzError(
-      code === "57014"
-        ? "La búsqueda tardó demasiado. Escribe un título y un artista más específicos."
-        : "No se pudo conectar con MusicBrainz local. Comprueba que PostgreSQL esté activo y la conexión configurada.",
-      503,
-    );
-  }
+  const params = new URLSearchParams({ q: title, artist });
+  return (await backendFetch<{ songs: Song[] }>(`/api/music/search?${params}`)).songs;
+}
+
+export async function recommendSongs(
+  seeds: string[],
+  excludeArtists: string[] = [],
+  options: RecommendationOptions = {}
+): Promise<RecommendationResponse> {
+  return backendFetch<RecommendationResponse>(
+    "/api/recommendations",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ seeds, excludeArtists, ...options }),
+    },
+    180_000 // Presupuesto backend de 45 s + finalizar una consulta/reintento ya en curso.
+  );
 }

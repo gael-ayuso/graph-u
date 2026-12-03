@@ -42,7 +42,13 @@ export default function HeadphonesVideo() {
   return (
     <div className={styles.heroStage}>
       <div className={styles.heroVisual} aria-hidden="true">
-        <div className={styles.headphonesCanvas}>
+        <div
+          className={styles.headphonesCanvas}
+          data-parallax="-0.16"
+          data-parallax-clamp="42"
+          data-parallax-anchor="top"
+          data-parallax-tablet="true"
+        >
           {failed ? (
             <Image src={poster} alt="" width={512} height={512} className={styles.headphonesImage} unoptimized />
           ) : (
@@ -64,7 +70,15 @@ export default function HeadphonesVideo() {
             />
           )}
         </div>
-        <p className={styles.visualCaption}>De lo que escuchas<br /><span>a lo que está por descubrir.</span></p>
+        <p
+          className={styles.visualCaption}
+          data-parallax="-0.07"
+          data-parallax-clamp="18"
+          data-parallax-anchor="top"
+          data-parallax-tablet="true"
+        >
+          De lo que escuchas <br /><span>a lo que está por descubrir.</span>
+        </p>
       </div>
       {!failed && (
         <button
@@ -74,7 +88,17 @@ export default function HeadphonesVideo() {
           aria-label={playing ? "Pausar rotación de auriculares" : "Reanudar rotación de auriculares"}
           onClick={togglePlayback}
         >
-          <span aria-hidden="true">{playing ? "[ II ]" : "[ > ]"}</span> {playing ? "Pausar" : "Reanudar"}
+          {playing ? (
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+              <rect x="2" y="2" width="2.5" height="8" />
+              <rect x="7.5" y="2" width="2.5" height="8" />
+            </svg>
+          ) : (
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+              <polygon points="3,2 10,6 3,10" />
+            </svg>
+          )}
+          {playing ? "Pausar" : "Reanudar"}
         </button>
       )}
     </div>

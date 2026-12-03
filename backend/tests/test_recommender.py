@@ -4,7 +4,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.recommender import build_graph, distribute, hybrid, interleave, rank
+from app.graph import build_graph
+from app.recommender import distribute, hybrid, interleave, rank
 
 
 def test_rank():

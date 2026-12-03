@@ -12,9 +12,8 @@ import psycopg
 import pytest
 from conftest import artist_dict, reachable_from, song_dict, uid
 
-from app import main
 from app import musicbrainz as mb
-from app import tag_recommendations
+from app import recommendation_common, tag_recommendations
 from app.tag_model import build_from_records, load_tag_model
 
 
@@ -699,7 +698,7 @@ def test_recommendations_resolve_seen_alias_when_local_catalog_recovers_mid_snap
     resolving = False
     paused = False
     active_source = mb.active_source
-    resolve_exclusions = main._resolve_exclusions
+    resolve_exclusions = recommendation_common.resolve_recording_exclusions
     public_lookup = Mock(side_effect=AssertionError("Seen IDs must not query the public catalog"))
     local_resolver = Mock(return_value={alias: EXCLUDED})
 
@@ -735,7 +734,7 @@ def test_recommendations_resolve_seen_alias_when_local_catalog_recovers_mid_snap
     monkeypatch.setattr(mb.mb_db, "is_active", lambda _: local_available)
     monkeypatch.setattr(mb.mb_db, "resolve_recording_ids", local_resolver)
     monkeypatch.setattr(mb, "_get", public_lookup)
-    monkeypatch.setattr(main, "_resolve_exclusions", resolve_with_pause)
+    monkeypatch.setattr(recommendation_common, "resolve_recording_exclusions", resolve_with_pause)
     monkeypatch.setattr(mb, "artists_by_tags", lambda _: [(artist_dict(artist_id, fresh_song["artist"]), {"rock": 1})])
     monkeypatch.setattr(mb, "album_tracks", lambda _: [first_song, fresh_song])
     assert mb.active_source() == "public_api"
@@ -767,7 +766,7 @@ def test_recommendations_pin_one_local_dsn_across_identity_and_enrichment(
     rejected = uid(80)
     dsn_a = "postgresql://fixture-user-a:fixture-secret-a@localhost/catalog_a"
     dsn_b = "postgresql://fixture-user-b:fixture-secret-b@localhost/catalog_b"
-    resolve_exclusions = main._resolve_exclusions
+    resolve_exclusions = recommendation_common.resolve_recording_exclusions
     paused = False
     operations = []
     public_lookup = Mock(side_effect=AssertionError("Pinned local requests must not use the public catalog"))
@@ -810,7 +809,7 @@ def test_recommendations_pin_one_local_dsn_across_identity_and_enrichment(
     monkeypatch.setattr(mb, "_get", public_lookup)
     monkeypatch.setattr(mb, "_recording_profile_api", public_lookup)
     monkeypatch.setattr(mb, "_album_tracks_api", public_lookup)
-    monkeypatch.setattr(main, "_resolve_exclusions", pause_then_resolve)
+    monkeypatch.setattr(recommendation_common, "resolve_recording_exclusions", pause_then_resolve)
 
     response = post(
         {"strategy": strategy, "seeds": [ROCK_JAZZ_SEED], "limit": 1, "rejectedRecordingIds": [rejected]},
@@ -838,7 +837,7 @@ def test_recommendations_keep_pinned_public_source_after_local_recovery(
     pause_request, post = concurrent_catalog_change
     dsn = "postgresql://localhost/public_pin_fixture"
     rejected = uid(80)
-    resolve_exclusions = main._resolve_exclusions
+    resolve_exclusions = recommendation_common.resolve_recording_exclusions
     public_lookup = Mock(return_value={"id": EXCLUDED})
     local_lookup = Mock(side_effect=AssertionError("Pinned public requests must not read the local catalog"))
 
@@ -851,7 +850,7 @@ def test_recommendations_keep_pinned_public_source_after_local_recovery(
         assert mb.is_local_db_active(force=True) is True
 
     monkeypatch.setenv("MUSICBRAINZ_DATABASE_URL", "")
-    monkeypatch.setattr(main, "_resolve_exclusions", resolve_after_recovery)
+    monkeypatch.setattr(recommendation_common, "resolve_recording_exclusions", resolve_after_recovery)
     monkeypatch.setattr(mb, "_get", public_lookup)
     monkeypatch.setattr(mb.mb_db, "resolve_recording_ids", local_lookup)
     monkeypatch.setattr(mb.mb_db, "recording_profile", local_lookup)
@@ -933,7 +932,7 @@ def test_recommendations_do_not_reuse_seen_mapping_after_public_resolution_and_l
     dsn = "postgresql://localhost/seen_recovery_fixture"
     alias = uid(80)
     local_available = False
-    resolve_exclusions = main._resolve_exclusions
+    resolve_exclusions = recommendation_common.resolve_recording_exclusions
     local_resolver = Mock(return_value={alias: EXCLUDED})
     public_lookup = Mock(side_effect=AssertionError("Seen IDs must not query the public catalog"))
     resolved_in_public = False
@@ -956,7 +955,7 @@ def test_recommendations_do_not_reuse_seen_mapping_after_public_resolution_and_l
     monkeypatch.setattr(mb.mb_db, "is_active", lambda _: local_available)
     monkeypatch.setattr(mb.mb_db, "resolve_recording_ids", local_resolver)
     monkeypatch.setattr(mb, "_get", public_lookup)
-    monkeypatch.setattr(main, "_resolve_exclusions", resolve_then_pause)
+    monkeypatch.setattr(recommendation_common, "resolve_recording_exclusions", resolve_then_pause)
 
     response = post(
         {"strategy": strategy, "seeds": [ROCK_JAZZ_SEED], "limit": 1, "excludeRecordings": [alias]},

@@ -2,7 +2,7 @@
 
 Abre `/demo`. Busca por título, artista o ambos; añade canciones a la lista y quítalas cuando quieras. La lista se conserva en el almacenamiento local del navegador y no se sincroniza con las cuentas de Clerk.
 
-Con canciones en la lista, pulsa «Iniciar desde Mi lista». Se capturan las primeras 10 como originales y se crea una primera tanda. Cada resultado conserva sus razones y su puntuación por canción de origen: etiquetas compartidas, similitud de Last.fm o colaboraciones. El algoritmo se describe en [backend/README.md](../backend/README.md).
+Con canciones en la lista, pulsa «Iniciar desde Mi lista». Se capturan las primeras 10 como originales y se crea una primera tanda. Cada resultado conserva sus razones y su puntuación por canción de origen: etiquetas compartidas, similitud de Last.fm o colaboraciones. El algoritmo se describe en [docs/backend/README.md](backend/README.md).
 
 Marca entre 1 y 10 recomendaciones de cualquier tanda con «Elegir para ampliar». El botón muestra cuántas elegiste: «Ampliar con 1 canción», «Ampliar con 2 canciones», etc. Púlsalo para buscar a partir de esas canciones. La selección es independiente de Guardar y de los votos. Cada ampliación añade una tanda al historial; también puedes elegir canciones de distintas tandas. «Otras desde las canciones iniciales» busca alternativas desde los originales y excluye artistas ya mostrados, sin usar la selección. El inicio y las alternativas no requieren seleccionar recomendaciones.
 
@@ -22,7 +22,7 @@ La exploración y su agrupación de tandas viven solo en la página: recargar o 
 
 La demo necesita el backend FastAPI en ejecución (`backend/`, puerto `8000`) y las claves de Clerk en `.env.local`, porque el middleware de Clerk envuelve todas las rutas.
 
-Ejecuta ambos servicios en **dos terminales distintas** desde la raíz del repositorio (consulta [backend/README.md](../backend/README.md#puesta-en-marcha) si aún no creaste el entorno virtual `.venv`):
+Ejecuta ambos servicios en **dos terminales distintas** desde la raíz del repositorio (consulta [docs/backend/README.md](backend/README.md#puesta-en-marcha) si aún no creaste el entorno virtual `.venv`):
 
 ```powershell
 # Terminal 1: backend FastAPI (Windows)

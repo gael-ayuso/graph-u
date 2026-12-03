@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import main
+from app import hybrid_engine, main
 from app import musicbrainz as mb
 
 
@@ -30,7 +30,7 @@ def isolate_sources(monkeypatch):
     rng = Random(0)
     monkeypatch.setattr(rng, "uniform", lambda *_: 0)
     monkeypatch.setattr(rng, "shuffle", lambda _: None)
-    monkeypatch.setattr(main, "Random", lambda: rng)
+    monkeypatch.setattr(hybrid_engine, "Random", lambda: rng)
     monkeypatch.setattr(mb, "_get", forbid)
     monkeypatch.setattr(mb, "_lastfm", forbid)
     monkeypatch.setattr(mb, "resolve_recording_ids", lambda ids, **_: {mbid: mbid for mbid in ids})

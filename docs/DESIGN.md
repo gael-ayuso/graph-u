@@ -122,7 +122,7 @@ Controls and cards have square corners. Thin olive rules define sections and fra
 - **Authentication:** Clerk retains its form behavior and Spanish localization inside the shared square shell. Inputs, social buttons and submit actions have a minimum height of 44px.
 - **Focus and motion:** links and buttons have a 2px clay focus outline with 6px offset. Color transitions last 140ms with ease-out. Reduced-motion preferences disable smooth scrolling and reduce transition duration.
 
-Cover provenance is recorded in [public/music/SOURCES.md](public/music/SOURCES.md). The preview uses Radiohead's In Rainbows and Daft Punk's Discovery artwork, with Reckoner and Digital Love labels.
+Cover provenance is recorded in [docs/MUSIC_SOURCES.md](MUSIC_SOURCES.md). The preview uses Radiohead's In Rainbows and Daft Punk's Discovery artwork, with Reckoner and Digital Love labels.
 
 ## Do's and Don'ts
 

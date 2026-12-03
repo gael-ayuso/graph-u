@@ -5,7 +5,7 @@ import pytest
 from app.content import explicit_metadata
 from conftest import artist_dict, song_dict, uid
 
-from app import main
+from app import hybrid_engine
 from app import musicbrainz as mb
 
 # isolate_external_sources reemplaza mb.recording_check; estas pruebas usan la función real.
@@ -113,10 +113,10 @@ def test_failed_metadata_without_backfill_reports_unavailable(client, monkeypatc
 
 def test_deadline_blocks_checks_and_marks_search_limited(monkeypatch):
     branch = {"song": song_dict(uid(1), "Seed", "Seed"), "tags": {}, "artistId": uid(10)}
-    monkeypatch.setattr(main, "_candidates", lambda *a: {"artists": [(artist_dict(uid(20), "Artist"), 1.0, ["rock"], [])], "hints": {uid(20): [(1.0, song_dict(uid(100), "Song", "Artist"))]}, "byId": {}, "tracksFailed": False, "searchLimited": False})
-    monkeypatch.setattr(main.time, "monotonic", lambda: 2.0)
+    monkeypatch.setattr(hybrid_engine, "_candidates", lambda *a: {"artists": [(artist_dict(uid(20), "Artist"), 1.0, ["rock"], [])], "hints": {uid(20): [(1.0, song_dict(uid(100), "Song", "Artist"))]}, "byId": {}, "tracksFailed": False, "searchLimited": False})
+    monkeypatch.setattr(hybrid_engine.time, "monotonic", lambda: 2.0)
     monkeypatch.setattr(mb, "recording_check", lambda _: pytest.fail("lookup beyond deadline"))
-    assert list(main._branch_queue(branch, set(), {uid(1)}, {}, 1, 1, 1.0, Random(0), allow_explicit=False)) == []
+    assert list(hybrid_engine._branch_queue(branch, set(), {uid(1)}, {}, 1, 1, 1.0, Random(0), allow_explicit=False)) == []
     assert branch["searchLimited"] is True
 
 
@@ -130,10 +130,10 @@ def test_deadline_blocks_lastfm_identity_lookup(monkeypatch):
         now = 2.0
         return ((song_dict(candidate, "Last.fm suggestion", "Candidate artist"), 0.9, artist),)
 
-    monkeypatch.setattr(main.time, "monotonic", lambda: now)
+    monkeypatch.setattr(hybrid_engine.time, "monotonic", lambda: now)
     monkeypatch.setattr(mb, "similar_songs", similar_songs)
     monkeypatch.setattr(mb, "resolve_recording_ids", lambda _: pytest.fail("identity lookup beyond deadline"))
-    queue = main._branch_queue(
+    queue = hybrid_engine._branch_queue(
         branch, set(), {seed}, {}, 1, 1, 1.0, Random(0), resolve_candidates=True,
     )
     assert list(queue) == []
@@ -146,7 +146,7 @@ def assert_clean_album_variant_survives(monkeypatch, catalog):
     monkeypatch.setattr(mb, "album_tracks", lambda _: catalog)
     rng = Random(0)
     monkeypatch.setattr(rng, "shuffle", lambda songs: None)
-    result = main._tracks(uid(20), {}, {}, rng=rng,
+    result = hybrid_engine._tracks(uid(20), {}, {}, rng=rng,
                           track_allowed=lambda song: not explicit_metadata(song.get("comment")))
     assert [song["id"] for song in result] == [uid(101)]
 

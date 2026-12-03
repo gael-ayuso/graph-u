@@ -9,7 +9,7 @@ from uuid import UUID
 import pytest
 from conftest import artist_dict, reachable_from, song_dict, uid
 
-from app import main
+from app import hybrid_engine
 from app import musicbrainz as mb
 
 pytestmark = pytest.mark.usefixtures("isolate_external_sources")
@@ -25,7 +25,7 @@ def test_repeated_seed_varies_selected_artists_without_changing_scores(client, m
     selections = set()
     for trial in range(8):
         # Entropía controlada para probar variación sin depender del azar del test.
-        monkeypatch.setattr(main, "Random", lambda trial=trial: Random(trial))
+        monkeypatch.setattr(hybrid_engine, "Random", lambda trial=trial: Random(trial))
         response = client.post("/api/recommendations", json={"seeds": [seed], "excludeArtists": [seed_artist, excluded_artist], "limit": 2})
         assert response.status_code == 200
         data = response.json()
@@ -47,7 +47,7 @@ def test_repeated_seed_varies_album_tracks_and_preserves_cached_catalog(client, 
     monkeypatch.setattr(mb, "album_tracks", lambda _: catalog)
     selections = set()
     for trial in range(8):
-        monkeypatch.setattr(main, "Random", lambda trial=trial: Random(trial))
+        monkeypatch.setattr(hybrid_engine, "Random", lambda trial=trial: Random(trial))
         response = client.post("/api/recommendations", json={
             "seeds": [seed], "limit": 2, "excludeRecordings": [uid(100)],
             "excludeVersions": [{"artistId": artist, "title": "Track 101"}],
@@ -70,7 +70,7 @@ def test_track_exploration_keeps_strong_hints_ahead_and_varies_close_matches():
     original = list(hints)
     orders = set()
     for trial in range(8):
-        tracks = main._tracks(uid(20), {uid(20): hints}, {}, rng=Random(trial))
+        tracks = hybrid_engine._tracks(uid(20), {uid(20): hints}, {}, rng=Random(trial))
         assert tracks[0]["id"] == uid(100)
         assert tracks[-1]["id"] == uid(103)
         orders.add(tuple(track["id"] for track in tracks))
@@ -87,7 +87,7 @@ def test_artist_exploration_never_promotes_a_distant_match(client, monkeypatch):
     })
     monkeypatch.setattr(mb, "album_tracks", lambda aid: [song_dict(uid(int(UUID(aid)) + 100), aid, aid)])
     for trial in range(8):
-        monkeypatch.setattr(main, "Random", lambda trial=trial: Random(trial))
+        monkeypatch.setattr(hybrid_engine, "Random", lambda trial=trial: Random(trial))
         response = client.post("/api/recommendations", json={"seeds": [seed], "limit": 1})
         assert response.status_code == 200
         rec = response.json()["recommendations"][0]
@@ -100,7 +100,7 @@ def test_artist_exploration_never_promotes_a_distant_match(client, monkeypatch):
 ])
 def test_discovery_mode_changes_selection_without_changing_affinity(client, monkeypatch, mode, expected_artist, expected_score):
     seed = uid(1)
-    monkeypatch.setattr(main, "Random", lambda: Random(1))
+    monkeypatch.setattr(hybrid_engine, "Random", lambda: Random(1))
     monkeypatch.setattr(mb, "recording_profile", lambda _: (song_dict(seed, "Seed", "Seed Artist"), {}, uid(10)))
     monkeypatch.setattr(mb, "similar_artists", lambda _: {
         uid(i): (artist_dict(uid(i), f"Artist {i}"), score)
@@ -124,7 +124,7 @@ def test_discovery_mode_controls_direct_track_exploration():
     hints = {artist: [(score, song_dict(uid(i), str(i), "Candidate"))
                       for i, score in [(100, 0.95), (101, 0.75), (102, 0.2)]]}
     for mode, expected in [("conservative", 100), ("balanced", 100), ("adventurous", 101)]:
-        tracks = main._tracks(artist, hints, {}, rng=Random(1), exploration_jitter=main.DISCOVERY_JITTER[mode])
+        tracks = hybrid_engine._tracks(artist, hints, {}, rng=Random(1), exploration_jitter=hybrid_engine.DISCOVERY_JITTER[mode])
         assert tracks[0]["id"] == uid(expected)
         assert tracks[-1]["id"] == uid(102)
 
@@ -731,7 +731,7 @@ def test_time_budget_preserves_early_results_and_skips_later_queries(client, mon
         if tags == ("synthpop",):
             return [(artist_dict(a_fast, "Fast Cand"), {"synthpop": 10})]
         if tags == ("krautrock",):
-            now[0] += main.RECOMMENDATION_SECONDS + 1.0
+            now[0] += hybrid_engine.RECOMMENDATION_SECONDS + 1.0
             return [(artist_dict(a_slow, "Slow Cand"), {"krautrock": 10})]
         if tags == ("ambient",):
             return [(artist_dict(a_third, "Third Cand"), {"ambient": 10})]
@@ -755,7 +755,7 @@ def test_time_budget_preserves_early_results_and_skips_later_queries(client, mon
             return [song_dict(uid(101), "Fast Pick", "Fast Cand")]
         return [song_dict(uid(201), "Should Not Fetch", "Slow Cand")]
 
-    monkeypatch.setattr(main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(hybrid_engine.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(mb, "recording_profile", lambda mbid: profiles[mbid])
     monkeypatch.setattr(mb, "artists_by_tags", fake_by_tags)
     monkeypatch.setattr(mb, "similar_songs", fake_similar_songs)
@@ -797,7 +797,7 @@ def test_time_budget_expired_during_initial_profiles_defers_pending_seed(client,
 
     def fake_profile(mbid: str):
         profile_calls.append(mbid)
-        now[0] += main.RECOMMENDATION_SECONDS + 1.0
+        now[0] += hybrid_engine.RECOMMENDATION_SECONDS + 1.0
         return (song_dict(mbid, "First Seed", "First Art"), {"rock": 10}, uid(91))
 
     def record_and_return_empty(name: str):
@@ -806,7 +806,7 @@ def test_time_budget_expired_during_initial_profiles_defers_pending_seed(client,
             return [] if name in {"tags", "albums"} else (() if name == "songs" else {})
         return _fn
 
-    monkeypatch.setattr(main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(hybrid_engine.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(mb, "recording_profile", fake_profile)
     monkeypatch.setattr(mb, "artists_by_tags", record_and_return_empty("tags"))
     monkeypatch.setattr(mb, "similar_songs", record_and_return_empty("songs"))
@@ -1147,7 +1147,7 @@ def test_partial_time_budget_limit_sets_search_limited_on_recommended_seed(clien
     now = [2000.0]
     queried_albums = []
 
-    monkeypatch.setattr(main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(hybrid_engine.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(
         mb,
         "recording_profile",
@@ -1165,7 +1165,7 @@ def test_partial_time_budget_limit_sets_search_limited_on_recommended_seed(clien
     def fake_albums(aid: str):
         queried_albums.append(aid)
         if aid == a_first:
-            now[0] += main.RECOMMENDATION_SECONDS + 1.0
+            now[0] += hybrid_engine.RECOMMENDATION_SECONDS + 1.0
             return [song_dict(uid(101), "First Fresh", "First Cand")]
         return [song_dict(uid(201), "Should Not Query", "Second Cand")]
 

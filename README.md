@@ -2,7 +2,7 @@
 
 Aplicación web de exploración y recomendación musical que conecta canciones, artistas, álbumes y géneros mediante grafos interactivos y recomendaciones explicables con datos de MusicBrainz.
 
-Este README resume el estado actual del proyecto e integra el alcance de [docs/REQUIEREMENTS.md](docs/REQUIEREMENTS.md) y [docs/PLAN_TECNICO.md](docs/PLAN_TECNICO.md). El nombre del proyecto es **GraphU**; su identificador de paquete es `graph-u`.
+Este README resume el estado actual del proyecto e integra el alcance de [docs/REQUIEREMENTS.md](docs/REQUIEREMENTS.md) y [docs/PLAN_TECNICO.md](docs/PLAN_TECNICO.md).
 
 ## Contenido
 
@@ -285,4 +285,4 @@ La generación de Prisma durante el build no necesita una conexión activa a Pos
 
 ## Contribuciones
 
-Antes de proponer cambios, revisa los requisitos en [docs/REQUIEREMENTS.md](docs/REQUIEREMENTS.md) y las instrucciones de [AGENTS.md](AGENTS.md). Describe el problema o la funcionalidad, mantén la documentación alineada con el comportamiento implementado y ejecuta las verificaciones correspondientes al cambio.
+Antes de proponer cambios, revisa los requisitos en [docs/REQUIEREMENTS.md](docs/REQUIEREMENTS.md). Describe el problema o la funcionalidad, mantén la documentación alineada con el comportamiento implementado y ejecuta las verificaciones correspondientes al cambio.
